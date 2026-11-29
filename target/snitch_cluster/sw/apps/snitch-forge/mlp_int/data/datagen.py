@@ -38,18 +38,19 @@ def main():
 
     x = i8(d[0])
     w, b = [], []
-    for l in range(3):
-        w.append(i8(d[l + 1] * d[l]))
-        b.append(bias(d[l + 1]))
+    for k in range(3):
+        w.append(i8(d[k + 1] * d[k]))
+        b.append(bias(d[k + 1]))
     a = x
-    for l in range(3):
-        prod = w[l].astype(np.int32).reshape(d[l + 1], d[l]) * a.astype(np.int32)
-        z = b[l] + np.sum(prod, axis=1, dtype=np.int32)
-        a = np.minimum(np.maximum(z >> 10, 0), 127).astype(np.int8) if l < 2 else z
+    for k in range(3):
+        prod = w[k].astype(np.int32).reshape(d[k + 1], d[k]) * a.astype(np.int32)
+        z = b[k] + np.sum(prod, axis=1, dtype=np.int32)
+        a = np.minimum(np.maximum(z >> 10, 0), 127).astype(np.int8) if k < 2 else z
     inputs = {"x": x, "W1": w[0], "W2": w[1], "W3": w[2]}
     sfd.write("mlp_int", args, seed, inputs=inputs, outputs={"out": a})
-    for l in range(3):  # the biases are int32, as the sums
-        print(sfd.format_vector_definition("const acc_t", f"b{l + 1}", b[l], alignment=sfd.ALIGNMENT))
+    for k in range(3):  # the biases are int32, as the sums
+        print(sfd.format_vector_definition("const acc_t", f"b{k + 1}", b[k],
+                                           alignment=sfd.ALIGNMENT))
         print()
 
 

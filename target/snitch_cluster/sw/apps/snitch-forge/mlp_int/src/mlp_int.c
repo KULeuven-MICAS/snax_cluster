@@ -29,8 +29,7 @@ static inline void sf_layer(const sf_t *sf, const in_t *w, const acc_t *b,
         acc_t s = b[r];
         for (uint32_t j = start; j < n_in; j++)
             s += (acc_t)row[j] * (acc_t)a[j];
-        for (uint32_t j = 0; j < start; j++)
-            s += (acc_t)row[j] * (acc_t)a[j];
+        for (uint32_t j = 0; j < start; j++) s += (acc_t)row[j] * (acc_t)a[j];
         if (aq) {
             // NB: an arithmetic right shift of an int32 is the kernel's floor
             // division by 1024
