@@ -27,7 +27,8 @@ from data_utils import format_vector_declaration, format_vector_definition  # no
 
 # TYPE: (in_t, acc_t). int64 and the presets i32, i16 and i8 are forge's
 # (snax-forge kernels/README.md); int32 is the cores' native width; int8 is a
-# copy's (dma_transpose: in and out one type).
+# copy's (dma_transpose: in and out one type); u8 is the image kernels' pixels,
+# uint8 in and uint16 sums (gray_blur_threshold).
 TYPES = {
     "int64": (np.int64, np.int64),
     "i32": (np.int32, np.int64),
@@ -35,9 +36,11 @@ TYPES = {
     "i8": (np.int8, np.int32),
     "int32": (np.int32, np.int32),
     "int8": (np.int8, np.int8),
+    "u8": (np.uint8, np.uint16),
 }
 
-C_TYPES = {np.int64: "int64_t", np.int32: "int32_t", np.int16: "int16_t", np.int8: "int8_t"}
+C_TYPES = {np.int64: "int64_t", np.int32: "int32_t", np.int16: "int16_t", np.int8: "int8_t",
+           np.uint16: "uint16_t", np.uint8: "uint8_t"}
 
 # Every array starts on a DMA beat
 ALIGNMENT = 64

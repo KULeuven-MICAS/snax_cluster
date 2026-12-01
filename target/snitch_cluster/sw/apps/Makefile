@@ -127,6 +127,7 @@ SUBDIRS += snitch-forge/bicg
 SUBDIRS += snitch-forge/gesummv
 SUBDIRS += snitch-forge/dma_transpose
 SUBDIRS += snitch-forge/mlp_int
+SUBDIRS += snitch-forge/gray_blur_threshold
 endif
 ifeq ($(CFG_OVERRIDE), cfg/snax_hypercorex_cluster.hjson)
 SUBDIRS += snax-hypercorex/test-csr
