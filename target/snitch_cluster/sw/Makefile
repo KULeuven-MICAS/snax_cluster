@@ -22,6 +22,7 @@ SUBDIRS += snax/xdma
 endif
 ifeq ($(CFG_OVERRIDE), cfg/snax_KUL_cluster.hjson)
 SUBDIRS += snax/xdma
+SUBDIRS += snax/gemmx
 endif
 
 ifeq ($(CFG_OVERRIDE), cfg/snax_compiler_test_cluster.hjson)
