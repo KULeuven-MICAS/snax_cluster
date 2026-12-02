@@ -461,9 +461,10 @@ def postprocessing_simd_golden_model(
     # Step 3: Right shift
     var = np.int32(var >> (shift_i - 1))
 
-    # Step 4: Apply double rounding if necessary
+    # Step 4: Apply double rounding if necessary (round to nearest, ties up: the
+    # right shift below rounds down for negative values as well)
     if double_round_i:
-        var = np.where(var >= 0, var + 1, var - 1)
+        var = var + 1
 
     # Step 5: Final right shift
     var = var >> 1
