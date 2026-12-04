@@ -8,7 +8,7 @@
 # D = A B + C over 8 x 8 blocks: A's block rows are 8 output pixels of a row, its columns 8
 # input channels (NC8HW8, a channel tile's plane of 8-byte pixels); B's block rows 8 output
 # channels, its columns 8 input channels; D8 the rescaled int8 output, NC8HW8 again. A row's W
-# pixels sit in a grid of G = 8 (W <= 8), the other G - W pixels computed and not used.
+# pixels sit in a grid of G = 8 (W <= 7), the other G - W pixels computed and not used.
 #
 # The nine jobs, all in one L1 arena (offsets below), each its streamers' loops in a table:
 #
@@ -20,9 +20,13 @@
 #   pw k   a 1 x 1 conv: K = C / 8 blocks over the input tiles. From d into the other padded
 #          buffer's interior, the fourth into act (pa's room, free by then).
 #
-# A padded buffer is (C/8, H + 2, G + 2, 8): the grid's G - W extra pixels land in columns
-# W + 1 to G, and column W + 1 is the right border the next depthwise reads, so after each
-# write the DMA core copies that column back from its own image (cols_pa, cols_pb). C is each
+# A padded buffer's tile is H + 3 lines of 64 bytes (8 pixels of 8 channels): padded pixel
+# (row, column) at pixel row * 8 + column + 7, so each interior row starts a line and D8 writes
+# it on a 64-byte superbank, as the KUL cluster's sparse interconnect requires of B, C and D8
+# (channel r only on the banks r mod 8). A row's left border is the line before's last pixel,
+# its right border pixel W of its own line; the grid's write of a row covers both the right
+# border and the next row's left border, so after each write the DMA core copies those two
+# columns back from the buffer's own image (cols_pa, cols_pb). C is each
 # output tile's bias row twice (64 bytes), read at C's second spatial stride 0 into all 8 rows;
 # the rescale at shift s, multiplier 1, zero points 0 and clip 0..127 is min(max(z >> s, 0),
 # 127). The pool and the classifier run on the GeMMX core. Before printing, the jobs run through
@@ -62,14 +66,23 @@ class Arena:
         return self.off[name]
 
 
+ORG = MESH - 1  # a padded buffer's pixel (0, 0): the last pixel of its first line
+
+
 def geometry(h, w, c):
-    if w > MESH:
-        sys.exit(f"ds_cnn_gemmx: W={w}: a row's pixels must fit one block of {MESH} (W <= 8)")
+    if w > MESH - 1:
+        sys.exit(f"ds_cnn_gemmx: W={w}: a row's pixels and its right border must fit one line "
+                 f"of {MESH} pixels (W <= {MESH - 1})")
     g = MESH
     ct = c // MESH
     xw = ds.S * (g - 1) + ds.KW  # x's columns as the grid reads them
-    wp = g + 2  # a padded buffer's columns
+    wp = MESH  # a padded buffer's pitch in pixels: one 64-byte line a row
     return g, ct, xw, wp
+
+
+def pixel(row, col):
+    """A padded buffer's pixel (row, column), as its index in the tile's pixels."""
+    return np.asarray(row) * MESH + np.asarray(col) + ORG
 
 
 def layouts(a, h, w, c):
@@ -80,9 +93,10 @@ def layouts(a, h, w, c):
     xg = np.zeros((1, x.shape[0], xw, MESH), dtype=np.int8)
     xg[0, :, :x.shape[1], 0] = x[:, :, 0].astype(np.int8)
 
-    def padded(p):  # (H + 2, W + 2, C) -> (CT, H + 2, G + 2, 8)
-        t = np.zeros((ct, h + 2, wp, MESH), dtype=np.int8)
-        t[:, :, :w + 2, :] = p.reshape(h + 2, w + 2, ct, MESH).transpose(2, 0, 1, 3)
+    def padded(p):  # (H + 2, W + 2, C) -> (CT, (H + 3) 8 pixels, 8)
+        t = np.zeros((ct, (h + 3) * MESH, MESH), dtype=np.int8)
+        at = pixel(np.arange(h + 2)[:, None], np.arange(w + 2)[None, :])
+        t[:, at, :] = p.reshape(h + 2, w + 2, ct, MESH).transpose(2, 0, 1, 3)
         return t
 
     pa, pb = padded(a["pa"]), padded(a["pb"])
@@ -103,8 +117,9 @@ def layouts(a, h, w, c):
     cs = [crow(a["b0"])] + [crow(a["bd"][k]) for k in range(4)]
     cs += [crow(a["bp"][k]) for k in range(4)]
 
-    def col(t):  # the right border column of rows 1..H: (CT, H, 8)
-        return t[:, 1:h + 1, w + 1, :].copy()
+    def col(t):  # per row 1..H its right border and row 2..H + 1's left: (CT, H, 2, 8)
+        rows = np.arange(1, h + 1)[:, None]
+        return t[:, pixel(rows + [[0, 1]], [[w + 1, 0]]), :].copy()
 
     return {"x": xg, "pa": pa, "pb": pb, "bconv": bconv, "bdw": bdw, "bpw": bpw, "c": cs,
             "cols_pa": col(pa), "cols_pb": col(pb)}
@@ -115,7 +130,7 @@ def plan(h, w, c, n):
     and GeMMX's K, N, M and shift, and the buffer whose border column it overwrites."""
     g, ct, xw, wp = geometry(h, w, c)
     ar = Arena()
-    plane_p = (h + 2) * wp * MESH  # a padded buffer's tile
+    plane_p = (h + 3) * MESH * MESH  # a padded buffer's tile
     plane_d = h * g * MESH  # d's and act's tile
     rows_x = ds.S * (h - 1) + ds.KH
     ar.take("xd", max(rows_x * xw * MESH, ct * plane_d))
@@ -125,16 +140,22 @@ def plan(h, w, c, n):
     ar.take("bdw", 4 * ct * 9 * 64)
     ar.take("bpw", 4 * ct * ct * 64)
     ar.take("c", 9 * ct * 64)
-    ar.take("cols_pa", ct * h * MESH)
-    ar.take("cols_pb", ct * h * MESH)
+    ar.take("cols_pa", ct * h * 2 * MESH)  # two border pixels a row
+    ar.take("cols_pb", ct * h * 2 * MESH)
     o = ar.off
-    inner = (wp + 1) * MESH  # a padded buffer's first interior pixel
+    inner = int(pixel(1, 1)) * MESH  # a padded buffer's first interior pixel, a line's first
     jobs = []
 
     def job(a, a_ss, a_tb, a_ts, b, b_tb, b_ts, c_off, d, d_tb, d_ts, k, shift, fix=None):
         nn, m = ct, h
         assert np.prod(a_tb) == k * nn * m and np.prod(b_tb) == k * nn * m
         assert np.prod(d_tb) == nn * m
+        # NB: the sparse interconnect lets channel r of B, C and D8 reach only the banks r mod 8,
+        # so their bases and temporal strides must sit on 64-byte lines (A's may not)
+        for base, ts in ((b, b_ts), (c_off, [0, 64, 0]), (d, d_ts)):
+            if base % 64 or any(t % 64 for t in ts):
+                sys.exit(f"ds_cnn_gemmx: a B, C or D8 base {base} or stride {ts} is not on a "
+                         "64-byte line, which the KUL cluster's sparse interconnect refuses")
         jobs.append(dict(a=a, a_ss=a_ss, a_tb=a_tb, a_ts=a_ts, b=b, b_tb=b_tb, b_ts=b_ts,
                          c=c_off, c_tb=[1, nn, m], c_ts=[0, 64, 0], d=d, d_tb=d_tb, d_ts=d_ts,
                          k=k, n=nn, m=m, shift=shift, fix=fix))
@@ -147,7 +168,8 @@ def plan(h, w, c, n):
     for k in range(4):
         src = "pa" if k % 2 == 0 else "pb"
         dst = "pb" if k % 2 == 0 else "pa"
-        job(o[src], MESH, [3, 3, 1, ct, 1, h], [MESH, wp * MESH, 0, plane_p, 0, wp * MESH],
+        job(o[src] + int(pixel(0, 0)) * MESH, MESH, [3, 3, 1, ct, 1, h],
+            [MESH, wp * MESH, 0, plane_p, 0, wp * MESH],
             o["bdw"] + k * ct * 9 * 64, [9, ct, h], [64, 9 * 64, 0], o["c"] + (1 + k) * ct * 64,
             o["xd"], [1, ct, h], [0, plane_d, g * MESH], 9, ds.SHIFTS["dw"])
         if k < 3:
@@ -221,12 +243,14 @@ def simulate(images, ar, jobs, geo, a, h, w, c, n):
 
 
 def restore(mem, buf, cols, geo, h, w):
-    """The DMA core's border copy: column W + 1 of rows 1..H of each tile, 8 bytes each."""
+    """The DMA core's border copy: per tile and row 1..H its right border and the next row's
+    left border, 8 bytes each, from the buffer's image."""
     for t in range(geo["ct"]):
         for r in range(h):
-            dst = buf + t * geo["plane_p"] + (r + 1) * geo["wp"] * MESH + (w + 1) * MESH
-            src = cols + (t * h + r) * MESH
-            mem[dst:dst + MESH] = mem[src:src + MESH]
+            for e, (row, col) in enumerate(((r + 1, w + 1), (r + 2, 0))):
+                dst = buf + t * geo["plane_p"] + int(pixel(row, col)) * MESH
+                src = cols + ((t * h + r) * 2 + e) * MESH
+                mem[dst:dst + MESH] = mem[src:src + MESH]
 
 
 def c_jobs(jobs, ar):
