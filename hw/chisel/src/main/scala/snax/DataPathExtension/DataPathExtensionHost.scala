@@ -16,6 +16,9 @@ class DataPathExtensionHostIO(extensionList: Seq[HasDataPathExtension], dataWidt
   }
   val start = Input(Bool())
   val busy  = Output(Bool())
+  // High when no beat is inside the host or waiting at its output (busy does not cover the cuts between extensions or
+  // a beat that waits at the output of an extension)
+  val empty = Output(Bool())
 
   def connectCfgWithList(csrList: IndexedSeq[UInt]): IndexedSeq[UInt] = {
     var remaincsrList = csrList
@@ -47,7 +50,8 @@ class DataPathExtensionHost(
 
   if (extensionList.isEmpty) {
     io.data.out <> io.data.in
-    io.busy := false.B
+    io.busy  := false.B
+    io.empty := ~io.data.out.valid
   } else {
     var remainingCSR  = io.cfg.userCsr.toIndexedSeq
     var remaingEnable = io.cfg.enable.asBools.toIndexedSeq
@@ -86,7 +90,10 @@ class DataPathExtensionHost(
     }
 
     // Connect busy signal
-    io.busy := extensions.map(_.io.busy_o).reduce(_ | _)
+    io.busy  := extensions.map(_.io.busy_o).reduce(_ | _)
+    io.empty := ~(extensions
+      .map(i => i.io.busy_o | i.io.data_i.valid | i.io.data_o.valid)
+      .reduce(_ | _) | io.data.out.valid)
 
     if (remainingCSR.length != 0)
       println(

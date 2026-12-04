@@ -400,6 +400,44 @@ class XDMATopTester extends AnyFreeSpec with ChiselScalatestTester {
         ) != 5
       ) {}
       println("[Zero-length copy Test] Test Finished")
+
+      // Test 6: Tasks whose reader and writer bounds give different beat counts, each followed by a plain copy. Every
+      // task must finish, and every destination must hold the first min(reader, writer) beats of its source only.
+      for (i <- 0 until input_data.length) {
+        tcdm_mem(8 * i) = input_data(i)
+      }
+      println("[Beat count mismatch Test] Test Started")
+      val allChannels = new RWParamTest(enabledChannel = 0xff, enabledByte = 0xff)
+      val noExtension   = new ExtParam(0, 0, 0, 0, 0)
+      var finishedTasks = 5
+      // (source, destination, reader beats, writer beats), 64 B per beat
+      Seq((0, 48, 4, 3), (1024, 52, 4, 4), (2048, 56, 3, 4), (3072, 60, 4, 4)).foreach {
+        case (src, dstKB, readerBeats, writerBeats) =>
+          val dst = dstKB * 1024
+          currentAddress = XDMATesterInfrastructure.setXDMA(
+            new AGUParamTest(Seq(src.toLong), Array(8), Array(64, 0), Array(readerBeats, 1)),
+            new AGUParamTest(Seq(dst.toLong, 0, 0, 0), Array(8), Array(64, 0), Array(writerBeats, 1)),
+            allChannels,
+            allChannels,
+            noExtension,
+            dut,
+            dut.io.csrIO
+          ) + 2
+          finishedTasks += 1
+          var polls = 0
+          while (
+            XDMATesterInfrastructure.read_csr(dut = dut, port = dut.io.csrIO, addr = currentAddress) != finishedTasks
+          ) {
+            polls += 1
+            if (polls > 1000) throw new Exception("[Beat count mismatch Test] A task does not finish. ")
+          }
+          for (w <- 0 until 4 * 8) {
+            val expected = if (w < readerBeats.min(writerBeats) * 8) Some(tcdm_mem(src + 8 * w)) else None
+            if (tcdm_mem.get(dst + 8 * w) != expected)
+              throw new Exception(f"[Beat count mismatch Test] Wrong data at 0x${dst + 8 * w}%x. ")
+          }
+      }
+      println("[Beat count mismatch Test] The test passes. ")
       println("All tests pass. All test threads are about to be terminated. ")
       testTerminated = true
     }

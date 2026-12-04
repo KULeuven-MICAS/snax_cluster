@@ -163,7 +163,27 @@ class XDMADataPath(readerParam: XDMAParam, writerParam: XDMAParam, clusterName: 
   // isChainedWrite is a signal to indicate if XDMA is inside the chained write mode
   // isChainedWrite will be assigned in the later state machine
   val isChainedWrite = WireInit(false.B)
-  io.writerBusy := writer.io.busy | isChainedWrite
+  // The writer itself is busy: this gates the data from the remote side
+  val writerBusy     = writer.io.busy | isChainedWrite
+
+  // A local task (local loopback, no chained write) ends only when none of its beats is left between the reader and
+  // the writer's TCDM requests, also when its reader and writer bounds give different beat counts. Beats that reach
+  // the writer after its last address, and the addresses that are left once the stream has run dry, are dropped by
+  // turning all writer channels off. So the next task never gets beats of this one, and the task does not wait forever.
+  val isLocalTask      = io.writerCfg.localLoopback && ~io.writerCfg.remoteLoopback
+  // Reads sent to the TCDM whose data has not come back yet
+  val readerPendingRsp = RegInit(0.U(16.W))
+  readerPendingRsp := readerPendingRsp + PopCount(io.tcdmReader.req.map(_.fire)) - PopCount(
+    io.tcdmReader.rsp.map(_.valid)
+  )
+  // No beat is left in the reader, the extensions or the writer's data buffer (the reader only counts if its data
+  // goes to the local writer)
+  val localStreamEmpty = (~io.readerCfg.localLoopback || (~reader.io.busy && reader.io.bufferEmpty &&
+    readerPendingRsp === 0.U && readerExtensions.io.empty)) && writerExtensions.io.empty && writer.io.dataBufferEmpty
+  val writerDrop = isLocalTask && (~writer.io.busy || localStreamEmpty)
+  writer.io.readerwriterCfg.enabledChannel := Mux(writerDrop, 0.U, io.writerCfg.readerwriterCfg.enabledChannel)
+
+  io.writerBusy := writerBusy | (isLocalTask && ~localStreamEmpty)
 
   // The following muxes and demuxes are used to do the local loopback and remote loopback, the wires connected to the reader and writer are: readerDataAfterExtension and writerDataBeforeExtension. The wires between all the demuxes and muxes should not be cutted
   // LocalLoopbackDemux takes the data from the Reader side, and send it to either the remote cluster (0) or loopback to the writer side (1)
@@ -263,9 +283,9 @@ class XDMADataPath(readerParam: XDMAParam, writerParam: XDMAParam, clusterName: 
   io.remoteXDMAData.toRemote <> remoteLoopbackMux.io.out
   // The input of the remoteLoopbackSplitter is the data that will be get from the remote side
   // But the data can only be transmitted when the writer is busy
-  remoteLoopbackSplitter.io.in.valid := io.remoteXDMAData.fromRemote.valid && io.writerBusy
+  remoteLoopbackSplitter.io.in.valid := io.remoteXDMAData.fromRemote.valid && writerBusy
   remoteLoopbackSplitter.io.in.bits  := io.remoteXDMAData.fromRemote.bits
-  io.remoteXDMAData.fromRemote.ready := remoteLoopbackSplitter.io.in.ready && io.writerBusy
+  io.remoteXDMAData.fromRemote.ready := remoteLoopbackSplitter.io.in.ready && writerBusy
 
   // Connect the AccompaniedCfg signal
   // Create three intermediate wires to convert from XDMAIntraClusterCfgIO to XDMADataPathCfgIO
@@ -301,7 +321,7 @@ class XDMADataPath(readerParam: XDMAParam, writerParam: XDMAParam, clusterName: 
   fromRemoteAccompaniedCfg.readyToTransfer := Mux(
     io.writerCfg.localLoopback,
     false.B,
-    io.writerBusy
+    writerBusy
   )
 
   fromRemoteAccompaniedCfg.taskType := Mux(

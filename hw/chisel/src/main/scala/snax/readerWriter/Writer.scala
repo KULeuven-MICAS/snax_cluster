@@ -124,7 +124,8 @@ class Writer(
   io.busy := addressgen.io.busy | (~addressgen.io.bufferEmpty)
 
   // The debug signal from the dataBuffer to see if AGU and requestor work correctly: It should be high when valid signal at the combined output is low
-  io.bufferEmpty := addressgen.io.bufferEmpty & dataBuffer.io.allEmpty
+  io.bufferEmpty     := addressgen.io.bufferEmpty & dataBuffer.io.allEmpty
+  io.dataBufferEmpty := dataBuffer.io.allEmpty
 }
 
 object WriterPrinter extends App {
