@@ -56,9 +56,11 @@ RANGES = ("forge", "full")
 _range = "forge"
 
 
-def parse(kernel, sizes):
+def parse(kernel, sizes, multiples=None):
     """The command line: one --<size> per name in ``sizes`` (upper case, as
-    data/Makefile passes them), --type and --seed. Adds in_t and acc_t."""
+    data/Makefile passes them), --type and --seed. Each size a positive multiple
+    of its entry in ``multiples`` (default SIZE_MULTIPLE; ds_cnn's image sizes
+    are any). Adds in_t and acc_t."""
     parser = argparse.ArgumentParser(description=f"{kernel}'s data.h, printed to stdout")
     for name in sizes:
         parser.add_argument(f"--{name.lower()}", dest=name, type=int, required=True)
@@ -68,9 +70,9 @@ def parse(kernel, sizes):
                         help="forge's range per kernel (default), or full: uniform over the type")
     args = parser.parse_args()
     for name in sizes:
-        v = getattr(args, name)
-        if v <= 0 or v % SIZE_MULTIPLE:
-            parser.error(f"{name} = {v}: give a positive multiple of {SIZE_MULTIPLE}")
+        v, m = getattr(args, name), (multiples or {}).get(name, SIZE_MULTIPLE)
+        if v <= 0 or v % m:
+            parser.error(f"{name} = {v}: give a positive multiple of {m}")
     if args.seed != "random" and not args.seed.isdigit():
         parser.error(f"--seed {args.seed}: give a non-negative integer or random")
     args.sizes = list(sizes)
