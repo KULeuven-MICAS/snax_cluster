@@ -8,4 +8,8 @@ include ./data/Makefile
 include ../Makefile
 include ../../common.mk
 
+# The bias seeds (acc[co] = b[co]) are copy loops, which clang turns into memcpy calls, and the
+# runtime has no memcpy
+RISCV_CFLAGS += -fno-builtin-memcpy
+
 $(DEP): $(DATA_H)
