@@ -3,30 +3,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // ds_cnn on the KUL cluster's GeMMX: keyword spotting's DS-CNN, the same
-// values as ds_cnn, as nine GeMMX jobs D = A B + C on its 8 x 8 x 8 array and
-// the pool and the classifier on the GeMMX core (data.h's datagen.py has the
-// layouts and checks the jobs against a model of the streamers):
+// values as ds_cnn, as eleven GeMMX jobs D = A B^T + C on its 8 x 8 x 8 array
+// (data.h's datagen.py has the layouts and checks the jobs against a model of
+// the streamers):
 //
-// - the conv (10 x 4, stride 2) with its one input channel in C8 tiles;
-// - per pair a depthwise, each channel tile a conv with block-diagonal
+// - the conv (10 x 4, stride 2) on an input stored packed, each pixel's 8
+//   channels a 2 x 4 piece of the window, so K = 5 blocks;
+// - per pair a depthwise, each channel tile a 3 x 3 conv with block-diagonal
 //   weights, then a pointwise, a 1 x 1 conv over the input tiles;
-// - each job's rescale at its shift, multiplier 1, zero points 0 and clip
-//   0..127, which is min(max(z >> s, 0), 127); its D8 lands where the next job
-//   reads it, NC8HW8 in one L1 arena;
-// - a row's pixels sit in a grid of 8 and a padded buffer's rows in 64-byte
-//   lines (each interior row a line's first pixel: B, C and D8 must start on
-//   a 64-byte superbank on this cluster's sparse interconnect), so a job that
-//   writes a padded buffer also writes its right border and the next row's
-//   left border, which the DMA core copies back from that buffer's own image
-//   before the next job.
+// - the pool (act through A's transposer against a block of ones over the
+//   real pixels) and the classifier (the pooled vector through A's transposer,
+//   the bias in C, D32 out);
+// - each D8 job's rescale at its shift, multiplier 1, zero points 0 and clip
+//   0..127, which is min(max(z >> s, 0), 127).
 //
-// The GeMMX core is the one worker: the run section holds the nine jobs'
-// CSRs, starts and waits, the border copies, the pool and the classifier. The
-// default build also prints each job's configuration and compute cycles.
+// Activations are C8 tiles stored column by column, so the 8 mesh rows run
+// down a column of 25 rows. A column's last block of 8 rows writes past the
+// image onto a padded buffer's bottom border, which the GeMMX core copies
+// back from its image before the next job reads it.
+//
+// The GeMMX core is the one worker. Every CSR but the starts is written while
+// the job before still runs (the CSR managers take writes when busy, and the
+// streamer and GeMMX take a job's CSRs when it starts); a start waits until
+// the job before has ended. SF_OVERLAP=0 configures after the wait instead.
+// The default build prints each job's configuration cycles and the cycles
+// from its start to the next's.
 
 #include "snitch_forge.h"
 
 #include "snax-gemmx-lib.h"
+
+#ifndef SF_OVERLAP
+#define SF_OVERLAP 1
+#endif
 
 #ifdef ENABLED_CHANNEL_READER_WRITER_0_CSR_NUM
 #define C_EN_WORDS ENABLED_CHANNEL_READER_WRITER_0_CSR_NUM
@@ -41,10 +50,6 @@ _Static_assert(T_BOUND_NUM_READER_0 >= 6 && T_BOUND_NUM_READER_1 >= 3 &&
                "ds_cnn_gemmx: the jobs need A's 6 temporal loops and 3 for "
                "the other streamers (the KUL cluster's)");
 
-typedef struct {
-    uint32_t config, compute;
-} job_cycles_t;
-
 // The first `used` loops given, the rest bound 1 and stride 0
 static void loops(int32_t *bound, uint32_t nb, int32_t *stride, uint32_t ns,
                   const int32_t *b, const int32_t *s, uint32_t used) {
@@ -52,12 +57,11 @@ static void loops(int32_t *bound, uint32_t nb, int32_t *stride, uint32_t ns,
     for (uint32_t i = 0; i < ns; i++) stride[i] = i < used ? s[i] : 0;
 }
 
-// One job, its bases offsets into the arena at `arena`
-static void gemmx_job(const sf_job_t *j, uintptr_t arena, job_cycles_t *t) {
-    uint32_t t0 = sf_tic();
+// One job's CSRs, its bases offsets into the arena at `arena`; no start
+static void configure(const sf_job_t *j, uintptr_t arena) {
     int32_t at = (int32_t)(arena - (uintptr_t)snrt_l1_next());
 
-    int32_t a_ss[S_STRIDE_NUM_READER_0] = {j->a_ss};
+    int32_t a_ss[S_STRIDE_NUM_READER_0] = {8};
     int32_t a_tb[T_BOUND_NUM_READER_0], a_ts[T_STRIDE_NUM_READER_0];
     loops(a_tb, T_BOUND_NUM_READER_0, a_ts, T_STRIDE_NUM_READER_0, j->a_tb,
           j->a_ts, 6);
@@ -76,12 +80,13 @@ static void gemmx_job(const sf_job_t *j, uintptr_t arena, job_cycles_t *t) {
         c_ts[T_STRIDE_NUM_READER_WRITER_0];
     loops(c_tb, T_BOUND_NUM_READER_WRITER_0, c_ts, T_STRIDE_NUM_READER_WRITER_0,
           j->c_tb, j->c_ts, 3);
-    // D32 is not written (the rescale is on): the library zeroes its bounds
+    // D32 (the classifier's logits): a block's 64 int32 in 256 bytes; the
+    // library zeroes D32's bounds when the rescale is on and D8's when off
     int32_t d32_ss[S_STRIDE_NUM_READER_WRITER_1] = {8, 64};
     int32_t d32_tb[T_BOUND_NUM_READER_WRITER_1],
         d32_ts[T_STRIDE_NUM_READER_WRITER_1];
     loops(d32_tb, T_BOUND_NUM_READER_WRITER_1, d32_ts,
-          T_STRIDE_NUM_READER_WRITER_1, j->c_tb, j->c_ts, 3);
+          T_STRIDE_NUM_READER_WRITER_1, j->d_tb, j->d_ts, 3);
 
     int32_t c_en[C_EN_WORDS];
     for (uint32_t i = 0; i < C_EN_WORDS; i++) c_en[i] = -1;  // all of C
@@ -94,39 +99,29 @@ static void gemmx_job(const sf_job_t *j, uintptr_t arena, job_cycles_t *t) {
     set_gemmx_streamer_csr(a_ss, a_tb, a_ts, 0, b_ss, b_tb, b_ts, 0, d8_ss,
                            d8_tb, d8_ts, 0, c_ss, c_tb, c_ts, 0, d32_ss, d32_tb,
                            d32_ts, 0, at + j->a, at + j->b, at + j->d,
-                           at + j->c, at + j->d, 0, 0, 0, c_en, 0);
+                           at + j->c, at + j->d, j->byp, j->ta, 0, c_en, 0);
     set_gemmx_csr(j->k, j->n, j->m, gen_subtraction_config(0, 0),
                   gen_csr0_config(0, 0, 127, 0), gen_csr1_config(false), shift,
-                  mult, j->m * j->n, 0);
-    uint32_t t1 = sf_tic();
-    set_gemmx_streamer_start();
-    set_gemmx_start();
-    wait_gemmx_and_streamer();
-    t->config = t1 - t0;
-    t->compute = sf_tic() - t1;
+                  mult, j->m * j->n, j->byp);
 }
 
-// The DMA core's border copy: per channel tile of the padded buffer at `buf`
-// and row 1..H, its right border (pixel W of the row's line) and the next
-// row's left border (the line's last pixel), from its image at `cols`
-static void border(uintptr_t buf, uintptr_t cols) {
+// The bottom border of columns 1..W of each tile of the padded buffer at
+// `buf`, from its image at `bot` (8 bytes a pixel, two words each)
+static void restore(uintptr_t buf, uintptr_t bot) {
+    const uint32_t *from = (const uint32_t *)bot;
     for (uint32_t t = 0; t < SF_CT; t++) {
-        uintptr_t line = buf + t * SF_PLANE_P + 2 * SF_WP * 8;  // row 1's line
-        const uintptr_t from = cols + t * SF_H * 16;
-        snrt_dma_start_2d((void *)(line + SF_W * 8), (const void *)from, 8,
-                          SF_WP * 8, 16, SF_H);
-        snrt_dma_start_2d((void *)(line + (SF_WP - 1) * 8),
-                          (const void *)(from + 8), 8, SF_WP * 8, 16, SF_H);
+        uint32_t *to = (uint32_t *)(buf + t * SF_PLANE_P +
+                                    (SF_RP + 8 + SF_H) * 8);  // column 1
+        for (uint32_t q = 0; q < SF_W; q++, from += 2, to += SF_RP * 2) {
+            to[0] = from[0];
+            to[1] = from[1];
+        }
     }
-    snrt_dma_wait_all();
 }
 
 int main() {
     sf_t sf = sf_init();
     uintptr_t arena = (uintptr_t)sf_l1(&sf, SF_ARENA);
-    in_t *wfl = (in_t *)sf_l1(&sf, sizeof(wf));
-    acc_t *bfl = (acc_t *)sf_l1(&sf, sizeof(bf));
-    in_t *a9 = (in_t *)sf_l1(&sf, SF_C);
     acc_t *outl = (acc_t *)sf_l1(&sf, sizeof(out));
 
     // the buffers below the cores' stacks, at the top of L1
@@ -142,57 +137,46 @@ int main() {
 
     sf_section(&sf, SF_DMA_IN);
     if (snrt_is_dm_core()) {
-        snrt_dma_start_1d((void *)(arena + SF_OFF_XD), x_g, sizeof(x_g));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_PA), pa_g, sizeof(pa_g));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_PB), pb_g, sizeof(pb_g));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_BCONV), b_conv,
-                          sizeof(b_conv));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_BDW), b_dw, sizeof(b_dw));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_BPW), b_pw, sizeof(b_pw));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_XP), xp, sizeof(xp));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_PA), pa, sizeof(pa));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_PB), pb, sizeof(pb));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BCONV), bconv, sizeof(bconv));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BDW), bdw, sizeof(bdw));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BPW), bpw, sizeof(bpw));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BFC), bfc, sizeof(bfc));
         snrt_dma_start_1d((void *)(arena + SF_OFF_C), c_all, sizeof(c_all));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_COLS_PA), cols_pa,
-                          sizeof(cols_pa));
-        snrt_dma_start_1d((void *)(arena + SF_OFF_COLS_PB), cols_pb,
-                          sizeof(cols_pb));
-        snrt_dma_start_1d(wfl, wf, sizeof(wf));
-        snrt_dma_start_1d(bfl, bf, sizeof(bf));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_ONES), ones, sizeof(ones));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BOT_PA), bot_pa,
+                          sizeof(bot_pa));
+        snrt_dma_start_1d((void *)(arena + SF_OFF_BOT_PB), bot_pb,
+                          sizeof(bot_pb));
         snrt_dma_wait_all();
     }
 
     sf_section(&sf, SF_RUN);
-    job_cycles_t jc[SF_JOBS];
-    uint32_t t0 = sf_tic();
-    for (uint32_t i = 0; i < SF_JOBS; i++) {
-        const sf_job_t *j = &sf_jobs[i];
-        if (sf_is_worker(&sf)) gemmx_job(j, arena, &jc[i]);
-        if (j->fix >= 0) {
-            // every core: the border is copied after the job and before the
-            // next reads it
-            snrt_cluster_hw_barrier();
-            if (snrt_is_dm_core()) border(arena + j->fix, arena + j->cols);
-            snrt_cluster_hw_barrier();
-        }
-    }
+    uint32_t cfg[SF_JOBS], at[SF_JOBS + 1];
     if (sf_is_worker(&sf)) {
-        // act is the last job's output at pa's room: (C/8, H, G, 8)
-        const in_t *act = (const in_t *)(arena + SF_OFF_PA);
-        for (uint32_t c = 0; c < SF_C; c++) {
-            acc_t s = 0;
-            const in_t *tile = act + (c / 8) * SF_PLANE_D + c % 8;
-            for (uint32_t r = 0; r < SF_H; r++)
-                for (uint32_t p = 0; p < SF_W; p++)
-                    s += tile[(r * SF_G + p) * 8];
-            // NB: an arithmetic right shift of an int32 is the kernel's
-            // floor division by 128
-            s >>= 7;
-            a9[c] = (in_t)(s < 0 ? 0 : (s > 127 ? 127 : s));
+        uint32_t t0 = sf_tic();
+        for (uint32_t i = 0; i < SF_JOBS; i++) {
+            const sf_job_t *before = i ? &sf_jobs[i - 1] : 0;
+            if (!SF_OVERLAP && before) wait_gemmx_and_streamer();
+            uint32_t c0 = sf_tic();
+            configure(&sf_jobs[i], arena);
+            cfg[i] = sf_tic() - c0;
+            if (before && before->fix >= 0) {
+                if (SF_OVERLAP) wait_gemmx_and_streamer();
+                restore(arena + before->fix, arena + before->bot);
+            }
+            // each start waits for the job before to end
+            set_gemmx_streamer_start();
+            set_gemmx_start();
+            at[i] = sf_tic();
         }
-        for (uint32_t n = 0; n < SF_N; n++) {
-            acc_t s = bfl[n];
-            for (uint32_t c = 0; c < SF_C; c++)
-                s += (acc_t)wfl[n * SF_C + c] * (acc_t)a9[c];
-            outl[n] = s;
-        }
+        wait_gemmx_and_streamer();
+        at[SF_JOBS] = sf_tic();
+        // the logits: row 0 of each class tile's D32 block
+        const acc_t *lg = (const acc_t *)(arena + SF_OFF_LOGITS);
+        for (uint32_t n = 0; n < SF_N; n++) outl[n] = lg[(n / 8) * 64 + n % 8];
         sf_toc(&sf, t0);
     }
 
@@ -206,8 +190,8 @@ int main() {
     if (sf.core != 0) return 0;
     int errors = sf_check(out, out_golden, SF_N);
     for (uint32_t i = 0; i < SF_JOBS; i++)
-        SF_PRINTF("snitch-forge job %u config: %u compute: %u\n", i,
-                  jc[i].config, jc[i].compute);
+        SF_PRINTF("snitch-forge job %u config: %u run: %u\n", i, cfg[i],
+                  at[i + 1] - at[i]);
     sf_report(&sf, "ds_cnn_gemmx", errors);
     return errors;
 }
