@@ -13,9 +13,12 @@
 // - each job's rescale at its shift, multiplier 1, zero points 0 and clip
 //   0..127, which is min(max(z >> s, 0), 127); its D8 lands where the next job
 //   reads it, NC8HW8 in one L1 arena;
-// - a row's pixels sit in a grid of 8, so a job that writes a padded buffer
-//   also writes its right border column, which the DMA core copies back from
-//   that buffer's own image before the next job.
+// - a row's pixels sit in a grid of 8 and a padded buffer's rows in 64-byte
+//   lines (each interior row a line's first pixel: B, C and D8 must start on
+//   a 64-byte superbank on this cluster's sparse interconnect), so a job that
+//   writes a padded buffer also writes its right border and the next row's
+//   left border, which the DMA core copies back from that buffer's own image
+//   before the next job.
 //
 // The GeMMX core is the one worker: the run section holds the nine jobs'
 // CSRs, starts and waits, the border copies, the pool and the classifier. The
@@ -103,13 +106,18 @@ static void gemmx_job(const sf_job_t *j, uintptr_t arena, job_cycles_t *t) {
     t->compute = sf_tic() - t1;
 }
 
-// The DMA core's border copy: column W + 1 of rows 1..H of each channel tile
-// of the padded buffer at `buf`, from its image at `cols`
+// The DMA core's border copy: per channel tile of the padded buffer at `buf`
+// and row 1..H, its right border (pixel W of the row's line) and the next
+// row's left border (the line's last pixel), from its image at `cols`
 static void border(uintptr_t buf, uintptr_t cols) {
-    for (uint32_t t = 0; t < SF_CT; t++)
-        snrt_dma_start_2d(
-            (void *)(buf + t * SF_PLANE_P + SF_WP * 8 + (SF_W + 1) * 8),
-            (const void *)(cols + t * SF_H * 8), 8, SF_WP * 8, 8, SF_H);
+    for (uint32_t t = 0; t < SF_CT; t++) {
+        uintptr_t line = buf + t * SF_PLANE_P + 2 * SF_WP * 8;  // row 1's line
+        const uintptr_t from = cols + t * SF_H * 16;
+        snrt_dma_start_2d((void *)(line + SF_W * 8), (const void *)from, 8,
+                          SF_WP * 8, 16, SF_H);
+        snrt_dma_start_2d((void *)(line + (SF_WP - 1) * 8),
+                          (const void *)(from + 8), 8, SF_WP * 8, 16, SF_H);
+    }
     snrt_dma_wait_all();
 }
 
