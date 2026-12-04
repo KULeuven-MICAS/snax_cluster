@@ -22,12 +22,12 @@
 // image onto a padded buffer's bottom border, which the GeMMX core copies
 // back from its image before the next job reads it.
 //
-// The GeMMX core is the one worker. Every CSR but the starts is written while
-// the job before still runs (the CSR managers take writes when busy, and the
-// streamer and GeMMX take a job's CSRs when it starts); a start waits until
-// the job before has ended. SF_OVERLAP=0 configures after the wait instead.
-// The default build prints each job's configuration cycles and the cycles
-// from its start to the next's.
+// The GeMMX core is the one worker. Each job's CSRs are written while the
+// job before still runs: the CSR managers take a start without blocking and
+// hold it until the unit is free, the next CSR write waits for that, and the
+// streamer and GeMMX latch a job's CSRs when it starts. SF_OVERLAP=0 waits
+// for each job before configuring the next, and prints each job's GeMMX and
+// streamer performance counters.
 
 #include "snitch_forge.h"
 
@@ -73,8 +73,9 @@ static void configure(const sf_job_t *j, uintptr_t arena) {
     int32_t d8_tb[T_BOUND_NUM_WRITER_0], d8_ts[T_STRIDE_NUM_WRITER_0];
     loops(d8_tb, T_BOUND_NUM_WRITER_0, d8_ts, T_STRIDE_NUM_WRITER_0, j->d_tb,
           j->d_ts, 3);
-    // NB: C's second spatial stride 0 reads a tile's 64 bytes, its bias row
-    // twice, into all 8 rows of the block
+    // NB: C reads a tile's first 8 channels (its bias row, then the row again)
+    // and the broadcaster copies the first 8 int32 into all 8 rows; with all
+    // 32 channels on, their reads of the same 8 words queue on the banks
     int32_t c_ss[S_STRIDE_NUM_READER_WRITER_0] = {8, 0};
     int32_t c_tb[T_BOUND_NUM_READER_WRITER_0],
         c_ts[T_STRIDE_NUM_READER_WRITER_0];
@@ -88,8 +89,7 @@ static void configure(const sf_job_t *j, uintptr_t arena) {
     loops(d32_tb, T_BOUND_NUM_READER_WRITER_1, d32_ts,
           T_STRIDE_NUM_READER_WRITER_1, j->d_tb, j->d_ts, 3);
 
-    int32_t c_en[C_EN_WORDS];
-    for (uint32_t i = 0; i < C_EN_WORDS; i++) c_en[i] = -1;  // all of C
+    int32_t c_en[C_EN_WORDS] = {0xff};  // channels 0..7: 64 bytes
     int32_t shift[SIMD_SHARED_BITPACKED_SHIFT_NUM];
     for (uint32_t i = 0; i < SIMD_SHARED_BITPACKED_SHIFT_NUM; i++)
         shift[i] = j->shift * 0x01010101;
@@ -99,7 +99,7 @@ static void configure(const sf_job_t *j, uintptr_t arena) {
     set_gemmx_streamer_csr(a_ss, a_tb, a_ts, 0, b_ss, b_tb, b_ts, 0, d8_ss,
                            d8_tb, d8_ts, 0, c_ss, c_tb, c_ts, 0, d32_ss, d32_tb,
                            d32_ts, 0, at + j->a, at + j->b, at + j->d,
-                           at + j->c, at + j->d, j->byp, j->ta, 0, c_en, 0);
+                           at + j->c, at + j->d, j->byp, j->ta, 0, c_en, 1);
     set_gemmx_csr(j->k, j->n, j->m, gen_subtraction_config(0, 0),
                   gen_csr0_config(0, 0, 127, 0), gen_csr1_config(false), shift,
                   mult, j->m * j->n, j->byp);
@@ -154,26 +154,25 @@ int main() {
     }
 
     sf_section(&sf, SF_RUN);
-    uint32_t cfg[SF_JOBS], at[SF_JOBS + 1];
+    uint32_t busy[SF_JOBS], sbusy[SF_JOBS];
     if (sf_is_worker(&sf)) {
         uint32_t t0 = sf_tic();
-        for (uint32_t i = 0; i < SF_JOBS; i++) {
+        for (uint32_t i = 0; i <= SF_JOBS; i++) {
             const sf_job_t *before = i ? &sf_jobs[i - 1] : 0;
-            if (!SF_OVERLAP && before) wait_gemmx_and_streamer();
-            uint32_t c0 = sf_tic();
+            if (before && (!SF_OVERLAP || i == SF_JOBS)) {
+                wait_gemmx_and_streamer();
+                busy[i - 1] = read_gemmx_perf_counter();
+                sbusy[i - 1] = read_gemmx_streamer_perf_counter();
+            }
+            if (i == SF_JOBS) break;
             configure(&sf_jobs[i], arena);
-            cfg[i] = sf_tic() - c0;
             if (before && before->fix >= 0) {
                 if (SF_OVERLAP) wait_gemmx_and_streamer();
                 restore(arena + before->fix, arena + before->bot);
             }
-            // each start waits for the job before to end
             set_gemmx_streamer_start();
             set_gemmx_start();
-            at[i] = sf_tic();
         }
-        wait_gemmx_and_streamer();
-        at[SF_JOBS] = sf_tic();
         // the logits: row 0 of each class tile's D32 block
         const acc_t *lg = (const acc_t *)(arena + SF_OFF_LOGITS);
         for (uint32_t n = 0; n < SF_N; n++) outl[n] = lg[(n / 8) * 64 + n % 8];
@@ -189,9 +188,10 @@ int main() {
     sf_section(&sf, SF_CHECK);
     if (sf.core != 0) return 0;
     int errors = sf_check(out, out_golden, SF_N);
-    for (uint32_t i = 0; i < SF_JOBS; i++)
-        SF_PRINTF("snitch-forge job %u config: %u run: %u\n", i, cfg[i],
-                  at[i + 1] - at[i]);
+    if (!SF_OVERLAP)
+        for (uint32_t i = 0; i < SF_JOBS; i++)
+            SF_PRINTF("snitch-forge job %u gemmx: %u streamer: %u\n", i,
+                      busy[i], sbusy[i]);
     sf_report(&sf, "ds_cnn_gemmx", errors);
     return errors;
 }

@@ -29,8 +29,9 @@
 # rows, RP rows in all. The last block of a column computes 8 T - H rows past the image, which
 # land on the bottom border and the spare rows below; after each job that writes a padded
 # buffer the GeMMX core copies the bottom border back from its image (bot_pa, bot_pb). The
-# pool's ones block is zero on those rows. C is each output tile's bias row twice (64 bytes),
-# read at C's second spatial stride 0 into all 8 rows; the rescale at shift s, multiplier 1,
+# pool's ones block is zero on those rows. C is each output tile's bias row twice (64 bytes):
+# C reads its first 8 channels and the broadcaster copies the row into all 8 rows (the model
+# reads it at C's second spatial stride 0, the same block); the rescale at shift s, multiplier 1,
 # zero points 0 and clip 0..127 is min(max(z >> s, 0), 127). Before printing, the jobs run
 # through a model of the streamers (the bases, strides and bounds the program writes) and
 # snax_utils' GeMMX rescale, and the logits must equal forward's.
