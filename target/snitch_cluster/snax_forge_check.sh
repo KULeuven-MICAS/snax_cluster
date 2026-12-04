@@ -24,20 +24,23 @@
 # must equal the expected one, and its `forge counter <task>: <c>` lines, in order, name the
 # expected tasks. Each counter's gap beyond its `forge fill <task>: <n>` (the group's streamer
 # fill: the COUNTER counts the streamer's head start before START, which the core's timing sets
-# and SNAX-GVSoC does not model; 0 without a fill line), as a share of the expected count,
+# and SNAX-GVSoC does not model; 0 without a fill line) or FLOOR_CYCLES (20), the larger (snax-forge's
+# D223: an instruction-block fetch between a task's two start writes moves a short task's counter
+# by up to a FIFO of beats, wherever the compiler lays the code), as a share of the expected count,
 #
-#   e = max(0, |got - want| - fill) / want
+#   e = max(0, |got - want| - max(fill, FLOOR_CYCLES)) / want
 #
 # gives the bundle's verdict from its worst counter: `PERFECT <name>` when every counter and the
-# data are equal, `NEAR <name>` up to NEAR_PCT (10 %, so everything within its fill), `WARNING
+# data are equal, `NEAR <name>` up to NEAR_PCT (10 %, so everything within its allowance), `WARNING
 # <name>` up to WARN_PCT (15 %), `FAIL <name>: <want> / <got>` beyond, or when the data line, a
 # task or a step differs; a line per counter that differs. Each design's whole output is kept in
 # logs/snax-forge-<name>-<sim>.txt, the verdict lines and each run's `forge cycles:` line in
 # logs/snax-forge-check.txt. Exit 1 when a design failed (FAIL), 2 on bad arguments.
 
 set -u
-NEAR_PCT=10   # D123: the bounds on a counter's gap beyond its fill, in % of its count
+NEAR_PCT=10   # D123: the bounds on a counter's gap beyond its allowance, in % of its count
 WARN_PCT=15
+FLOOR_CYCLES=20   # D223: a gap up to this many cycles never counts against a counter
 HERE=$(cd "$(dirname "$0")" && pwd)   # target/snitch_cluster
 REPO=$(cd "$HERE/../.." && pwd)
 LOGS=$HERE/logs
@@ -71,10 +74,10 @@ report() {  # report LINE: to the terminal and to the check file
 
 # compare WANT GOT: the verdict of the run's forge lines GOT against WANT (forge_expected.txt)
 # as its last line, `PERFECT`, `NEAR <e>`, `WARNING <e>` or `FAIL <e>` (e the worst counter's
-# gap beyond its fill, in % of the expected count; `FAIL -` when the data line, the number of
+# gap beyond its fill or the floor, the larger, in % of the expected count; `FAIL -` when the data line, the number of
 # counters or a task's name differs), after a line per counter that differs.
 compare() {
-    awk -v near="$NEAR_PCT" -v warn="$WARN_PCT" '
+    awk -v near="$NEAR_PCT" -v warn="$WARN_PCT" -v floor="$FLOOR_CYCLES" '
         function split_line(x, n,   i) { i = index(x, ": "); name = substr(x, n, i - n); value = substr(x, i + 2) + 0 }
         FNR == NR && /^forge counter / { split_line($0, 15); wn[++nw] = name; wv[nw] = value; next }
         FNR == NR && /^forge fill / { split_line($0, 12); fill[name] = value; next }
@@ -90,11 +93,13 @@ compare() {
                 if (d == 0) continue
                 exact = 0
                 f = (wn[j] in fill) ? fill[wn[j]] : 0
-                over = (d > f) ? d - f : 0
+                a = (f > floor) ? f : floor
+                what = (f > floor) ? "its fill" : "the floor"
+                over = (d > a) ? d - a : 0
                 e = (over == 0) ? 0 : (wv[j] > 0 ? 100 * over / wv[j] : 100)
                 if (e > worst) worst = e
-                if (over == 0) printf "  %s: counter %d against %d, within its fill %d\n", wn[j], gv[j], wv[j], f
-                else printf "  %s: counter %d against %d, %d beyond its fill %d (%.1f %%)\n", wn[j], gv[j], wv[j], over, f, e
+                if (over == 0) printf "  %s: counter %d against %d, within %s %d\n", wn[j], gv[j], wv[j], what, a
+                else printf "  %s: counter %d against %d, %d beyond %s %d (%.1f %%)\n", wn[j], gv[j], wv[j], over, what, a, e
             }
             if (bad) print "FAIL -"
             else if (exact) print "PERFECT"
@@ -144,7 +149,7 @@ for B in $BUNDLES; do
         notes=$(echo "$out" | head -n -1)
         case ${verdict%% *} in
             PERFECT) report "PERFECT $name" ;;
-            NEAR|WARNING) report "${verdict%% *} $name: the worst counter ${verdict#* } % beyond its fill" ;;
+            NEAR|WARNING) report "${verdict%% *} $name: the worst counter ${verdict#* } % beyond its fill or the floor" ;;
             *) report "FAIL $name: ${want//$'\n'/; } / ${got//$'\n'/; }"; failed=1 ;;
         esac
         [ -z "$notes" ] || report "$notes"
