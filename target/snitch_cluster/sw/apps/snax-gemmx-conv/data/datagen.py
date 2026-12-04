@@ -298,9 +298,8 @@ def emit_conv_data(**kwargs):
     # -----------------------------------------------------------
     # streamer setting for data mover A
     # -----------------------------------------------------------
-    # NC8HW8
-    # Aslstride0 = tileSize * stride_w
-    Aslstride0 = 8
+    # NC8HW8: A's rows are output pixels, stride_w input pixels of tileSize bytes apart
+    Aslstride0 = tileSize * stride_w
 
     # K dim
     Atlbound0 = Kw
