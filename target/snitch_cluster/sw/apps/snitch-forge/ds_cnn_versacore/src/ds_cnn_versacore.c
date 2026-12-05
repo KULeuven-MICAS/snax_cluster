@@ -10,7 +10,7 @@
 // - the conv (10 x 4, stride 2) on an input stored packed, each word a 2 x 4
 //   piece of the window;
 // - per pair a depthwise, a 3 x 3 conv of a plane's 8 channels with
-//   block-diagonal weights, then a pointwise over d's planes;
+//   two packed weight words per tap, then a pointwise over d's C8 planes;
 // - the pool, a tile the 8 planes and its beats the pixels against an
 //   identity block, and the classifier, whose sums are the logits;
 // - every layer but the classifier through D's two rescales at its shift,
@@ -46,7 +46,7 @@
 
 int main() {
     sf_t sf = sf_init();
-    // B's channels each read their own banks, so the arena starts on B's beat
+    // The address layout assigns the movers' bank phases relative to bank 0.
     uintptr_t arena = (uintptr_t)sf_l1(&sf, SF_ARENA + SF_ARENA_ALIGN);
     arena = (arena + SF_ARENA_ALIGN - 1) & ~(uintptr_t)(SF_ARENA_ALIGN - 1);
 

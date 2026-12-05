@@ -6,26 +6,18 @@
 A VersaCore cluster sized for keyword spotting's DS-CNN (MLPerf Tiny, snax-forge's ds_cnn;
 sw/apps/snitch-forge/ds_cnn_versacore runs it whole, and its data/datagen.py has the layouts).
 
-The pointwise layers are 77 % of the multiplies and take a 64-channel pixel from each of 16
-pixels and 8 x 64 weights a cycle, 24 of the 32 banks; the array is 1024 MACs. One core runs
-the jobs and drives the DMA.
+The 1024-MAC output-stationary array is [Mu, Ku, Nu] = [16, 8, 8]. A pointwise
+beat takes 16 words of activations and 8 words of weights. The 1024-bit C/D port
+loads a 16-by-8 tile's int32 biases in four beats and writes its requantized int8
+output in one. The 40 accelerator ports share 32 TCDM banks.
 
-    array   one shape, [Mu, Ku, Nu] = [16, 8, 8], output stationary: a tile is 16 pixels by 8
-            output channels, a beat 8 input channels of each
-    A       16 pixels' words (8 channels each), any bank; the channels can be switched off
-            (the depthwise uses 13, the pool 8, the classifier 1)
-    B       8 output channels' words (8 weights each). Channel i reaches the banks i modulo 4:
-            the depthwise's second tile of a column takes a copy of its blocks 12 banks on
-    C / D   the bias in and the sums out, 16 int32 a beat (8 words), on shared ports: a tile's
-            128 are 8 beats, as many as the pointwise's beats of A and B
-    D       through two rescales in a row, which together are a = min(max(z >> s, 0), 127):
-            HasRescaleDown to int16 (input zero point 2^(s-1) for the floor, output zero point
-            -2^15, so its lower clamp is the relu), then HasRescaleDownEfficient to int8 (input
-            zero point -2^15, x 2 >> 1, its upper clamp at 127); both off for the logits. A
-            tile's 16 pixels then are 2 beats.
+For depthwise, A reads 13 successive C8 pixels and B reads just two words per tap.
+The 7-by-9 byte transpose places eight packed weights on an 8-by-8 anti-diagonal.
+Both height tiles use the same weight image. The mapper permutes the DW bias and
+the input-channel dimension of the next pointwise weights to match.
 
-The movers ask the banks at the default priority (the emptiest reader, the fullest writer
-first): the depthwise's reader of 13 sliding words loses most when it has to wait.
+D applies HasRescaleDown (32 to 16 bits) and HasRescaleDownEfficient (16 to 8 bits)
+to implement min(max(z >> s, 0), 127). Both are disabled for the classifier.
 
 Naming convention:
     The configuration file is named as snax_<cluster_name>_cluster.hjson
@@ -58,7 +50,6 @@ Naming convention:
         user_width: 3
         tcdm:
         {
-            // The model with its activations is 90 KiB
             size: 128
             banks: 32
             sparse_interconnect: true
@@ -154,23 +145,14 @@ Naming convention:
                 [
                     snax_versacore
                 ]
-                // A 16, B 8, C / D 8
-                snax_tcdm_ports: 32
-                // A's and C / D's channels reach every bank, B's channel i the banks i modulo 4
+                // A 16, B 8, shared C/D 16
+                snax_tcdm_ports: 40
+                // DW moves B by one bank between kernel rows. All movers reach every bank.
                 sparse_interconnect_config:
                 [
-                    [
-                        16
-                        1
-                    ]
-                    [
-                        8
-                        4
-                    ]
-                    [
-                        8
-                        1
-                    ]
+                    [16, 1]
+                    [8, 1]
+                    [16, 1]
                 ]
                 snax_num_rw_csr: 7
                 snax_num_ro_csr: 2
@@ -217,8 +199,8 @@ Naming convention:
                 snax_versacore_array_output_d_width: 4096
                 snax_versacore_serial_a_width: 1024
                 snax_versacore_serial_b_width: 512
-                // C and D 8 words a beat
-                snax_versacore_serial_c_d_width: 512
+                // 32 int32 values, or 16 TCDM words per beat
+                snax_versacore_serial_c_d_width: 1024
                 snax_versacore_adder_tree_delay: 0
                 snax_versacore_spatial_unrolling:
                 [
@@ -251,9 +233,8 @@ Naming convention:
     }
     snax_versacore_streamer_template:
     {
-        // A: 2 loops inside a tile (the depthwise's tap columns and rows), then the columns,
-        // a column's tiles and the planes. B: the beats, the columns (stride 0), the tiles
-        // (to the depthwise's second copy) and the planes
+        // A walks the DW tap columns and rows, output columns, tiles and C8 planes.
+        // B revisits the nine packed taps for each tile of a plane.
         data_reader_params:
         {
             spatial_bounds:
@@ -280,11 +261,16 @@ Naming convention:
                 4
                 4
             ]
-            // A's channels can be switched off
+            datapath_extensions:
+            [
+                {}
+                {HasTransposer: {row: [7], col: [9], elementWidth: [8], dataWidth: 512}}
+            ]
+            // DW enables only the first two B words
             configurable_channel:
             [
                 1
-                0
+                1
             ]
         }
         // C: a plane's bias row held for its tiles, then the planes. D: a tile's beats, the
@@ -294,10 +280,10 @@ Naming convention:
             spatial_bounds:
             [
                 [
-                    8
+                    16
                 ]
                 [
-                    8
+                    16
                 ]
             ]
             temporal_dim:
@@ -307,13 +293,13 @@ Naming convention:
             ]
             num_channel:
             [
-                8
-                8
+                16
+                16
             ]
             fifo_depth:
             [
-                2
-                2
+                4
+                4
             ]
             datapath_extensions:
             [
@@ -323,19 +309,19 @@ Naming convention:
                     {
                         in_elementWidth: 32
                         out_elementWidth: 16
-                        dataWidth: 512
+                        dataWidth: 1024
                     }
                     HasRescaleDownEfficient:
                     {
                         in_elementWidth: 16
                         out_elementWidth: 8
-                        dataWidth: 512
+                        dataWidth: 1024
                     }
                 }
             ]
         }
-        // D's extensions: the enable CSR and 4 CSRs a rescale
-        datapath_extension_csr_num: 9
+        // One B transpose enable, one D enable and four CSRs per rescale
+        datapath_extension_csr_num: 10
         snax_library_name: versacore-forge
     }
 }

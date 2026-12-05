@@ -67,6 +67,8 @@ class Cluster:
         rd, rw = st["data_reader_params"], st["data_reader_writer_params"]
         self.channels = {"a": rd["num_channel"][0], "b": rd["num_channel"][1],
                          "c": rw["num_channel"][0], "d": rw["num_channel"][1]}
+        extensions = rd.get("datapath_extensions", [])
+        self.b_transpose = extensions[1].get("HasTransposer") if len(extensions) > 1 else None
         self.spatial = {"a": rd["spatial_bounds"][0], "b": rd["spatial_bounds"][1],
                         "c": rw["spatial_bounds"][0], "d": rw["spatial_bounds"][1]}
         self.loops = {"a": rd["temporal_dim"][0], "b": rd["temporal_dim"][1],
@@ -267,6 +269,19 @@ def run(mem, cluster, job):
         return data.reshape(at.shape[0], -1)[:, :nbytes]
 
     a8, b8, c8 = read("a", mu * ku), read("b", nu * ku), read("c", cd_bytes)
+    # In single-transfer mode TransposerUnit transposes the low matrix bytes,
+    # then zero-extends the result to the width of the port.
+    if job.get("transpose_b"):
+        cfg = cluster.b_transpose
+        if not cfg or cfg["elementWidth"] != [8] or len(cfg["row"]) != 1 or len(cfg["col"]) != 1:
+            fail("B transpose requires a single int8 matrix")
+        rows, cols = cfg["row"][0], cfg["col"][0]
+        size = rows * cols
+        if size > b8.shape[1]:
+            fail("B transpose needs more than one beat")
+        transposed = b8[:, :size].reshape(-1, rows, cols).transpose(0, 2, 1)
+        b8 = np.zeros_like(b8)
+        b8[:, :size] = transposed.reshape(-1, size)
     if len(a8) != beats * tiles or len(b8) != beats * tiles:
         fail(f"A's {len(a8)} or B's {len(b8)} beats are not {beats} x {tiles}")
     if len(c8) != cd_beats * tiles:
@@ -321,6 +336,8 @@ def job_csrs(cluster, job):
             out.append((f"ENABLED_CHANNEL_{tag}", full if m["en"] is None else m["en"], False))
         elif m["en"] is not None:
             fail(f"mover {which.upper()} has no channel enable in this cluster")
+    if cluster.b_transpose:
+        out.append(("READER_EXTENSION_1_CSR_BASE", int(job.get("transpose_b", False)), False))
     shift = job["shift"]
     out += [("VC_RQ1_INPUT_ZP", (1 << (shift - 1)) if shift else 0, False),
             ("VC_RQ1_SHIFT", shift, False),
@@ -335,7 +352,7 @@ def job_csr_num(cluster):
     """The CSRs a job writes: what csr_program's rows hold at most, a word each."""
     movers = sum(1 + len(cluster.spatial[w]) + 2 * cluster.loops[w] + int(cluster.masked[w])
                  for w in "abcd")
-    return movers + 6
+    return movers + 6 + int(bool(cluster.b_transpose))
 
 
 def csr_program(cluster, jobs):
