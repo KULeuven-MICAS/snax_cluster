@@ -70,6 +70,12 @@ SUBDIRS += snax-xdma-rescale-down
 SUBDIRS += snax-xdma-rescale-up
 SUBDIRS += snax-xdma-avgpool
 endif
+ifeq ($(CFG_OVERRIDE), cfg/snax_versacore_mlp_cluster.hjson)
+SUBDIRS += snitch-forge/mlp_int_versacore
+endif
+ifeq ($(CFG_OVERRIDE), cfg/snax_versacore_kws_cluster.hjson)
+SUBDIRS += snitch-forge/ds_cnn_versacore
+endif
 ifeq ($(CFG_OVERRIDE), cfg/snax_versacore_to_cluster.hjson)
 SUBDIRS += snax-versacore-to-matmul
 SUBDIRS += snax-versacore-to-matmul-profile

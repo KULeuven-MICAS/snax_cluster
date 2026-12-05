@@ -66,12 +66,13 @@ class RescaleDownPE(
   io.data_o := intervalled_out.asSInt
 }
 
-class HasRescaleDown(in_elementWidth: Int = 32, out_elementWidth: Int = 8) extends HasDataPathExtension {
+class HasRescaleDown(in_elementWidth: Int = 32, out_elementWidth: Int = 8, dataWidth: Int = 512)
+    extends HasDataPathExtension {
   implicit val extensionParam:          DataPathExtensionParam =
     new DataPathExtensionParam(
       moduleName = "RescaleDown",
       userCsrNum = 4,
-      dataWidth  = 512
+      dataWidth  = dataWidth
     )
   def instantiate(clusterName: String): RescaleDown            =
     Module(
