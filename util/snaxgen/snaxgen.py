@@ -347,6 +347,12 @@ def streamer_csr_num(acc_cfgs):
         if acc_cfgs["snax_streamer_cfg"]["has_C_broadcast"]:
             streamer_csr_num += 1
 
+    # The CSRs of the datapath extensions no flag above counts, given as a number: per
+    # mover with extensions its enable CSR, and each extension's own CSRs (its userCsrNum)
+    streamer_csr_num += acc_cfgs["snax_streamer_cfg"].get(
+        "datapath_extension_csr_num", 0
+    )
+
     return streamer_csr_num
 
 

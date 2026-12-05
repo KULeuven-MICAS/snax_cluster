@@ -443,6 +443,15 @@ sources:
     files:
       - target/snitch_cluster/generated/snax_versacore_dse_cluster_wrapper.sv
 
+  # VersaCore sized for one model each (cfg/snax_versacore_{mlp,kws}_cluster.hjson)
+  - target: snax_versacore_mlp_cluster
+    files:
+      - target/snitch_cluster/generated/snax_versacore_mlp_cluster_wrapper.sv
+
+  - target: snax_versacore_kws_cluster
+    files:
+      - target/snitch_cluster/generated/snax_versacore_kws_cluster_wrapper.sv
+
   - target: snax_xdma_cluster
     files:
       - target/snitch_cluster/generated/snax_xdma_cluster_wrapper.sv
