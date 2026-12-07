@@ -176,7 +176,7 @@
             reader_agu_temporal_dimension: 5
             writer_agu_temporal_dimension: 5
             reader_extensions: {
-                HasEncoderSoftmax: {}
+                HasEncoderSoftmax: {expLanes: 32, quotientBits: 2}
                 HasEncoderNormalize: {}
             }
             writer_extensions: {}

@@ -9,9 +9,12 @@
 #include "snax-versacore-forge.h"
 #include "snax-xdma-lib.h"
 
-#if !defined(READER_EXT_ENCODERSOFTMAX) || !defined(READER_EXT_ENCODERNORMALIZE) || \
-    ENABLED_CHANNEL_READER_0_CSR_NUM != 1 || ENABLED_CHANNEL_READER_1_CSR_NUM != 1 || \
-    READER_WRITER_EXTENSION_0_CSR_NUM != 2 || S_STRIDE_NUM_READER_WRITER_0 != 2 || \
+#if !defined(READER_EXT_ENCODERSOFTMAX) ||                            \
+    !defined(READER_EXT_ENCODERNORMALIZE) ||                          \
+    ENABLED_CHANNEL_READER_0_CSR_NUM != 1 ||                          \
+    ENABLED_CHANNEL_READER_1_CSR_NUM != 1 ||                          \
+    READER_WRITER_EXTENSION_0_CSR_NUM != 2 ||                         \
+    S_STRIDE_NUM_READER_WRITER_0 != 2 ||                              \
     S_STRIDE_NUM_READER_WRITER_1 != 3 || T_BOUND_NUM_READER_0 != 3 || \
     T_BOUND_NUM_READER_1 != 3 || T_BOUND_NUM_READER_WRITER_0 != 2 ||  \
     T_BOUND_NUM_READER_WRITER_1 != 3
@@ -29,7 +32,7 @@ enum array_shape { SHAPE_8X8X8 = 0, SHAPE_4X8X16 = 1 };
 // Each set bit selects the 4x8x16 shape for that stage if N contains full
 // 16-column tiles. The check workload has only eight columns in V^T and E V.
 #ifndef ENCODER_WIDE_STAGES
-#define ENCODER_WIDE_STAGES (1u << FF1)
+#define ENCODER_WIDE_STAGES (1u << (DH == 16 ? EV : FF2))
 #endif
 static inline enum array_shape stage_shape(unsigned stage, unsigned columns) {
     return (ENCODER_WIDE_STAGES & (1u << stage)) && columns % 16 == 0
@@ -81,35 +84,32 @@ static void init_array(void) {
 // including any gap between rows of a head view. A and B gather one 64-bit
 // word per row; the temporal loops walk K, then the N and M tiles.
 // shift=0 returns int32, otherwise D's two rescales return int8.
-static void gemm(enum array_shape shape, const int8_t *a, const int8_t *b,
-                 void *outp, unsigned m, unsigned k, unsigned n, unsigned lda,
-                 unsigned ldb, unsigned ldo, unsigned shift, int relu,
-                 const int8_t *residual) {
+// Inlining makes the shape, masks and tile strides constants at each call.
+static inline __attribute__((always_inline)) void gemm_configure(
+    enum array_shape shape, unsigned m, unsigned k, unsigned n, unsigned lda,
+    unsigned ldb, unsigned ldo, unsigned shift, int relu, int has_residual) {
     const int wide = shape == SHAPE_4X8X16;
     const unsigned mu = wide ? 4 : 8, nu = wide ? 16 : 8;
     const unsigned mt = m / mu, kt = k / KU, nt = n / nu;
     csrw_ss(VC_ARRAY_SHAPE, shape);
     csrw_ss(ENABLED_CHANNEL_READER_0, wide ? 0x0f : 0xff);
     csrw_ss(ENABLED_CHANNEL_READER_1, wide ? 0xffff : 0xff);
-    csrw_ss(BASE_PTR_READER_0_LOW, (uintptr_t)a);
     csrw_ss(S_STRIDE_READER_0_0, lda);
     csrw_ss(T_BOUND_READER_0_0, kt);
     csrw_ss(T_BOUND_READER_0_1, nt);
     csrw_ss(T_BOUND_READER_0_2, mt);
     csrw_ss(T_STRIDE_READER_0_2, mu * lda);
 
-    csrw_ss(BASE_PTR_READER_1_LOW, (uintptr_t)b);
     csrw_ss(S_STRIDE_READER_1_0, ldb);
     csrw_ss(T_BOUND_READER_1_0, kt);
     csrw_ss(T_BOUND_READER_1_1, nt);
     csrw_ss(T_BOUND_READER_1_2, mt);
     csrw_ss(T_STRIDE_READER_1_1, nu * ldb);
 
-    if (residual) {
+    if (has_residual) {
         // C gathers the 64 residual bytes in tile order, then expands them
         // into four raw int32 beats.
         // Starting the accumulator at residual * 2^shift adds before clamp.
-        csrw_ss(BASE_PTR_READER_WRITER_0_LOW, (uintptr_t)residual);
         csrw_ss(ENABLED_CHANNEL_READER_WRITER_0, 0xff);
         csrw_ss(S_STRIDE_READER_WRITER_0_0, wide ? 8 : ldo);
         csrw_ss(S_STRIDE_READER_WRITER_0_1, wide ? ldo : 2 * ldo);
@@ -125,7 +125,6 @@ static void gemm(enum array_shape shape, const int8_t *a, const int8_t *b,
         csrw_ss(T_BOUND_READER_WRITER_0_1, mt * nt);
         csrw_ss(READER_WRITER_EXTENSION_0_CSR_BASE, 0);
     }
-    csrw_ss(BASE_PTR_READER_WRITER_1_LOW, (uintptr_t)outp);
     csrw_ss(T_BOUND_READER_WRITER_1_1, nt);
     csrw_ss(T_BOUND_READER_WRITER_1_2, mt);
     if (shift) {
@@ -160,10 +159,28 @@ static void gemm(enum array_shape shape, const int8_t *a, const int8_t *b,
     }
     csrw_ss(VC_ACCUM_BOUND, kt);
     csrw_ss(VC_OUTPUT_BOUND, mt * nt);
+}
+
+// The streamer and array retain the job geometry and rescale CSRs after a
+// launch. A batch advances only the tensor pointers between jobs.
+static inline __attribute__((always_inline)) void gemm_launch(
+    const int8_t *a, const int8_t *b, void *outp, const int8_t *residual) {
+    csrw_ss(BASE_PTR_READER_0_LOW, (uintptr_t)a);
+    csrw_ss(BASE_PTR_READER_1_LOW, (uintptr_t)b);
+    csrw_ss(BASE_PTR_READER_WRITER_1_LOW, (uintptr_t)outp);
+    if (residual) csrw_ss(BASE_PTR_READER_WRITER_0_LOW, (uintptr_t)residual);
     asm volatile("fence rw, rw" ::: "memory");
     vc_start();
     vc_wait();
     asm volatile("" ::: "memory");
+}
+
+static inline __attribute__((always_inline)) void gemm(
+    enum array_shape shape, const int8_t *a, const int8_t *b, void *outp,
+    unsigned m, unsigned k, unsigned n, unsigned lda, unsigned ldb,
+    unsigned ldo, unsigned shift, int relu, const int8_t *residual) {
+    gemm_configure(shape, m, k, n, lda, ldb, ldo, shift, relu, residual != NULL);
+    gemm_launch(a, b, outp, residual);
 }
 
 // Each of the two xDMA reader extensions has one parameter register.
@@ -233,18 +250,17 @@ static void run_encoder(sf_t *sf, workspace_t *w, uint32_t cycles[STAGES]) {
     uint32_t t, start = sf_tic();
     if (sf->core == 0) {
         init_array();
-        gemm(stage_shape(PROJ, D), w->in.x, w->in.wq, w->q, L, D, D, D, D, D,
-             10, 0, 0);
-        gemm(stage_shape(PROJ, D), w->in.x, w->in.wk, w->k, L, D, D, D, D, D,
-             10, 0, 0);
+        gemm_configure(stage_shape(PROJ, D), L, D, D, D, D, D, 10, 0, 0);
+        gemm_launch(w->in.x, w->in.wq, w->q, NULL);
+        gemm_launch(w->in.x, w->in.wk, w->k, NULL);
         // Wv X^T produces the layout each head's E V GEMMs consume.
         gemm(stage_shape(PROJ, L), w->in.wv, w->in.x, w->vt, D, D, L, D, D,
              L, 10, 0, 0);
         cycles[PROJ] = sf_tic() - start;
         t = sf_tic();
+        gemm_configure(stage_shape(SCORES, L), L, DH, L, D, D, L, 8, 0, 0);
         for (unsigned h = 0; h < H; ++h)
-            gemm(stage_shape(SCORES, L), w->q + h * DH, w->k + h * DH,
-                 w->scores + h * L * L, L, DH, L, D, D, L, 8, 0, 0);
+            gemm_launch(w->q + h * DH, w->k + h * DH, w->scores + h * L * L, NULL);
         cycles[SCORES] = sf_tic() - t;
     }
     t = sf_tic();
@@ -254,14 +270,14 @@ static void run_encoder(sf_t *sf, workspace_t *w, uint32_t cycles[STAGES]) {
     if (sf->core == 0) {
         cycles[SOFTMAX] = sf_tic() - t;
         t = sf_tic();
+        const unsigned row_bytes = sizeof(softmax_row_t);
+        gemm_configure(stage_shape(EV, DH), L, L, DH, row_bytes, L,
+                       row_bytes / sizeof(int32_t), 0, 0, 0);
         for (unsigned h = 0; h < H; ++h) {
             softmax_row_t *p = w->prob + h * L;
             const int8_t *vt = w->vt + h * DH * L;
-            unsigned ld_sum = sizeof(*p) / sizeof(int32_t);
-            gemm(stage_shape(EV, DH), p->lo, vt, p->u_lo, L, L, DH, sizeof(*p),
-                 L, ld_sum, 0, 0, 0);
-            gemm(stage_shape(EV, DH), p->hi, vt, p->u_hi, L, L, DH, sizeof(*p),
-                 L, ld_sum, 0, 0, 0);
+            gemm_launch(p->lo, vt, p->u_lo, NULL);
+            gemm_launch(p->hi, vt, p->u_hi, NULL);
         }
         cycles[EV] = sf_tic() - t;
     }
