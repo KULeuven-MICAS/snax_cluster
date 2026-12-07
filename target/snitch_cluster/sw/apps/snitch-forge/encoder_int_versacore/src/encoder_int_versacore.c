@@ -9,15 +9,14 @@
 #include "snax-versacore-forge.h"
 #include "snax-xdma-lib.h"
 
-#if !defined(READER_EXT_ENCODERSOFTMAX) ||                            \
-    !defined(READER_EXT_ENCODERNORMALIZE) ||                          \
-    ENABLED_CHANNEL_READER_0_CSR_NUM != 1 ||                          \
-    ENABLED_CHANNEL_READER_1_CSR_NUM != 1 ||                          \
-    READER_WRITER_EXTENSION_0_CSR_NUM != 2 ||                         \
-    S_STRIDE_NUM_READER_WRITER_0 != 2 ||                              \
-    S_STRIDE_NUM_READER_WRITER_1 != 3 || T_BOUND_NUM_READER_0 != 3 || \
-    T_BOUND_NUM_READER_1 != 3 || T_BOUND_NUM_READER_WRITER_0 != 2 ||  \
-    T_BOUND_NUM_READER_WRITER_1 != 3
+#if !defined(READER_EXT_ENCODERSOFTMAX) ||                                    \
+    !defined(READER_EXT_ENCODERNORMALIZE) ||                                  \
+    ENABLED_CHANNEL_READER_0_CSR_NUM != 1 ||                                  \
+    ENABLED_CHANNEL_READER_1_CSR_NUM != 1 ||                                  \
+    READER_WRITER_EXTENSION_0_CSR_NUM != 2 ||                                 \
+    S_STRIDE_NUM_READER_WRITER_0 != 2 || S_STRIDE_NUM_READER_WRITER_1 != 3 || \
+    T_BOUND_NUM_READER_0 != 3 || T_BOUND_NUM_READER_1 != 3 ||                 \
+    T_BOUND_NUM_READER_WRITER_0 != 2 || T_BOUND_NUM_READER_WRITER_1 != 3
 #error "Generate headers for cfg/snax_versacore_encoder_cluster.hjson."
 #endif
 
@@ -179,7 +178,8 @@ static inline __attribute__((always_inline)) void gemm(
     enum array_shape shape, const int8_t *a, const int8_t *b, void *outp,
     unsigned m, unsigned k, unsigned n, unsigned lda, unsigned ldb,
     unsigned ldo, unsigned shift, int relu, const int8_t *residual) {
-    gemm_configure(shape, m, k, n, lda, ldb, ldo, shift, relu, residual != NULL);
+    gemm_configure(shape, m, k, n, lda, ldb, ldo, shift, relu,
+                   residual != NULL);
     gemm_launch(a, b, outp, residual);
 }
 
@@ -254,13 +254,14 @@ static void run_encoder(sf_t *sf, workspace_t *w, uint32_t cycles[STAGES]) {
         gemm_launch(w->in.x, w->in.wq, w->q, NULL);
         gemm_launch(w->in.x, w->in.wk, w->k, NULL);
         // Wv X^T produces the layout each head's E V GEMMs consume.
-        gemm(stage_shape(PROJ, L), w->in.wv, w->in.x, w->vt, D, D, L, D, D,
-             L, 10, 0, 0);
+        gemm(stage_shape(PROJ, L), w->in.wv, w->in.x, w->vt, D, D, L, D, D, L,
+             10, 0, 0);
         cycles[PROJ] = sf_tic() - start;
         t = sf_tic();
         gemm_configure(stage_shape(SCORES, L), L, DH, L, D, D, L, 8, 0, 0);
         for (unsigned h = 0; h < H; ++h)
-            gemm_launch(w->q + h * DH, w->k + h * DH, w->scores + h * L * L, NULL);
+            gemm_launch(w->q + h * DH, w->k + h * DH, w->scores + h * L * L,
+                        NULL);
         cycles[SCORES] = sf_tic() - t;
     }
     t = sf_tic();
@@ -288,12 +289,12 @@ static void run_encoder(sf_t *sf, workspace_t *w, uint32_t cycles[STAGES]) {
     if (sf->core != 0) return;
     cycles[NORM] = sf_tic() - t;
     t = sf_tic();
-    gemm(stage_shape(OUTPUT, D), w->o, w->in.wo, w->a, L, D, D, D, D, D, 8,
-         0, w->in.x);
+    gemm(stage_shape(OUTPUT, D), w->o, w->in.wo, w->a, L, D, D, D, D, D, 8, 0,
+         w->in.x);
     cycles[OUTPUT] = sf_tic() - t;
     t = sf_tic();
-    gemm(stage_shape(FF1, F), w->a, w->in.w1, w->g, L, D, F, D, D,
-         FF2_STRIDE, 10, 1, 0);
+    gemm(stage_shape(FF1, F), w->a, w->in.w1, w->g, L, D, F, D, D, FF2_STRIDE,
+         10, 1, 0);
     cycles[FF1] = sf_tic() - t;
     t = sf_tic();
     gemm(stage_shape(FF2, D), w->g, w->in.w2, w->y, L, F, D, FF2_STRIDE,
