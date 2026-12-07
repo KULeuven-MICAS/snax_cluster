@@ -376,6 +376,11 @@ sources:
       # Level 1
       - target/snitch_cluster/generated/snax_versacore_dse_cluster_xdma/snax_versacore_dse_cluster_xdma_wrapper.sv
 
+  - target: snax_versacore_encoder_cluster_xdma
+    files:
+      - target/snitch_cluster/generated/snax_versacore_encoder_cluster_xdma/snax_versacore_encoder_cluster_xdma.sv
+      - target/snitch_cluster/generated/snax_versacore_encoder_cluster_xdma/snax_versacore_encoder_cluster_xdma_wrapper.sv
+
   - target: snax_xdma_cluster_xdma
     files:
       # Level 0
@@ -443,7 +448,7 @@ sources:
     files:
       - target/snitch_cluster/generated/snax_versacore_dse_cluster_wrapper.sv
 
-  # VersaCore sized for one model each (cfg/snax_versacore_{mlp,kws}_cluster.hjson)
+  # VersaCore clusters sized for individual workloads
   - target: snax_versacore_mlp_cluster
     files:
       - target/snitch_cluster/generated/snax_versacore_mlp_cluster_wrapper.sv
@@ -451,6 +456,10 @@ sources:
   - target: snax_versacore_kws_cluster
     files:
       - target/snitch_cluster/generated/snax_versacore_kws_cluster_wrapper.sv
+
+  - target: snax_versacore_encoder_cluster
+    files:
+      - target/snitch_cluster/generated/snax_versacore_encoder_cluster_wrapper.sv
 
   - target: snax_xdma_cluster
     files:
