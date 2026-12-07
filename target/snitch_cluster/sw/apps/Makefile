@@ -38,6 +38,7 @@ SUBDIRS += snax-xdma-transpose
 SUBDIRS += snax-xdma-elementwise-add
 SUBDIRS += snitch-forge/mlp_int_gemmx
 SUBDIRS += snitch-forge/ds_cnn_gemmx
+SUBDIRS += snitch-forge/encoder_int_gemmx
 SUBDIRS += snax-gemmx-matmul
 endif
 # The FP16 SIMD apps below need the StreamMap / StreamReduce / StreamElementwise /
