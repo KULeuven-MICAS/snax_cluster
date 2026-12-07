@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // ds_cnn on a VersaCore cluster (cfg/snax_versacore_kws_cluster.hjson):
-// keyword spotting's DS-CNN, the same values as ds_cnn, as eleven jobs
+// keyword spotting's DS-CNN, the same values as ds_cnn, as jobs
 // D = A B^T + C on the array (data.h's datagen.py has the layouts and the jobs,
 // and checks them against a model of the hardware):
 //
@@ -19,18 +19,27 @@
 // Activations are planes of 8 channels a word, stored column by column; a
 // layer's tiles are 16 pixels down a column, two a column.
 //
-// The DMA moves the inputs to L1 in one transfer, as data.h lays them out,
-// and the padded buffer from the zero memory (its borders are the depthwise's
-// padding), or pa and pb from their images where the borders are data. The
-// VersaCore core is the one worker. Each job's CSRs are written while the job
-// before still runs: a start waits for its unit to be free, and the streamer
-// and VersaCore take a job's CSRs as it starts. SF_OVERLAP=0 waits for each
-// job before configuring the next, and prints each job's VersaCore and
-// streamer performance counters.
+// The DMA moves the inputs to L1 in one transfer, as data.h lays them out.
+// The padded buffer's borders are the depthwise's padding. Where they are
+// zero and the worker drives the DMA itself, a job with every reader channel
+// off clears the buffer: A, B and C are then zeros without a request to L1,
+// and D writes the zero sums. The worker starts it from constants before the
+// DMA, so the two run side by side; the core could not configure it later,
+// as a DMA burst holds up its instructions and its L1 accesses. With another
+// core for the DMA, or a cluster whose channels cannot all be switched off,
+// the buffer comes from the zero memory, and where the borders are data pa
+// and pb come from their images.
 //
-// Every CSR write is in the run section, as the other snitch-forge programs'
-// are. SF_PRECONFIG=1 moves the first job's to the DMA section, where the
-// worker only waits for the inputs: the run section then opens on the start.
+// The VersaCore core is the one worker. Each job's CSRs are written while the
+// job before still runs: a start waits for its unit to be free, and the
+// streamer and VersaCore take a job's CSRs as it starts. data.h has the
+// writes with their values as constants, a job's less what the job before
+// left as it needs. SF_OVERLAP=0 waits for each job before configuring the
+// next, and prints each job's VersaCore and streamer performance counters.
+//
+// The network's CSR writes are all in the run section, as the other
+// snitch-forge programs' are; the DMA section has the clear job's and the
+// CSRs no job changes.
 
 #include "snitch_forge.h"
 
@@ -40,9 +49,18 @@
 #define SF_OVERLAP 1
 #endif
 
-#ifndef SF_PRECONFIG
-#define SF_PRECONFIG 0
-#endif
+// One job of the network: its CSRs, its start and, after the last job or
+// with SF_OVERLAP=0, its end and its counters
+#define SF_RUN_JOB(i, arena)                                      \
+    if ((i) >= SF_CLEAR_JOBS) {                                   \
+        SF_JOB_CSRS(i, arena);                                    \
+        vc_start();                                               \
+        if (!SF_OVERLAP || (i) == SF_JOBS - 1) {                  \
+            vc_wait();                                            \
+            busy[i] = csrr_ss(VC_PERF_COUNTER);                   \
+            sbusy[i] = csrr_ss(STREAMER_PERFORMANCE_COUNTER_CSR); \
+        }                                                         \
+    }
 
 int main() {
     sf_t sf = sf_init();
@@ -61,45 +79,46 @@ int main() {
         return 1;
     }
 
+    int worker = sf_is_worker(&sf);
+    // the clear job is the worker's to start, before the DMA it drives
+    int clears = SF_CLEAR_JOBS && worker && snrt_is_dm_core();
+
     sf_section(&sf, SF_DMA_IN);
     if (snrt_is_dm_core()) {
+        if (clears) {
+            vc_init();
+            SF_INIT_CSRS(arena);
+            SF_JOB_CSRS(0, arena);
+            vc_start();
+        }
         snrt_dma_start_1d((void *)arena, sf_in, sizeof(sf_in));
 #if SF_ZERO_PADS
-        snrt_dma_start_1d((void *)(arena + SF_OFF_PA),
-                          (const void *)snrt_zero_memory_ptr(), SF_PAD_BYTES);
+        if (!clears)
+            snrt_dma_start_1d((void *)(arena + SF_OFF_PA),
+                              (const void *)snrt_zero_memory_ptr(),
+                              SF_PAD_BYTES);
 #else
         snrt_dma_start_1d((void *)(arena + SF_OFF_PA), sf_pa, SF_PAD_BYTES);
         snrt_dma_start_1d((void *)(arena + SF_OFF_PB), sf_pb, SF_PAD_BYTES);
 #endif
+        snrt_dma_wait_all();
+        if (clears) vc_wait();
     }
-#if SF_PRECONFIG
-    if (sf_is_worker(&sf)) {
-        vc_init();
-        SF_INIT_CSRS(arena);
-        SF_FIRST_JOB_CSRS(arena);
-    }
-#endif
-    if (snrt_is_dm_core()) snrt_dma_wait_all();
 
     sf_section(&sf, SF_RUN);
     uint32_t busy[SF_JOBS], sbusy[SF_JOBS];
-    if (sf_is_worker(&sf)) {
+    if (worker) {
         uint32_t t0 = sf_tic();
-        // a job's CSR values, in L1 with the inputs
-        const uint32_t *v = (const uint32_t *)(arena + SF_OFF_JOBS);
-#if !SF_PRECONFIG
-        vc_init();
-        SF_INIT_CSRS(arena);
+        // the clear job is done, or the DMA has cleared the buffer: then its
+        // CSRs are still written, as the next job's writes build on them
+        if (!clears) {
+            vc_init();
+            SF_INIT_CSRS(arena);
+#if SF_CLEAR_JOBS
+            SF_JOB_CSRS(0, arena);
 #endif
-        for (uint32_t i = 0; i < SF_JOBS; i++, v += SF_JOB_VALS) {
-            if (i || !SF_PRECONFIG) SF_JOB_CSRS(v, arena);
-            vc_start();
-            if (!SF_OVERLAP || i == SF_JOBS - 1) {
-                vc_wait();
-                busy[i] = csrr_ss(VC_PERF_COUNTER);
-                sbusy[i] = csrr_ss(STREAMER_PERFORMANCE_COUNTER_CSR);
-            }
         }
+        SF_FOR_JOBS(SF_RUN_JOB, arena)
         sf_toc(&sf, t0);
     }
 
@@ -113,7 +132,7 @@ int main() {
     if (sf.core != 0) return 0;
     int errors = sf_check(out, out_golden, SF_N);
     if (!SF_OVERLAP)
-        for (uint32_t i = 0; i < SF_JOBS; i++)
+        for (uint32_t i = SF_CLEAR_JOBS; i < SF_JOBS; i++)
             SF_PRINTF("snitch-forge job %u versacore: %u streamer: %u\n", i,
                       busy[i], sbusy[i]);
     SF_PRINTF("snitch-forge ideal cycles: %u\n", SF_IDEAL_CYCLES);

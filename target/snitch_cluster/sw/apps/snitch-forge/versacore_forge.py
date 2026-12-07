@@ -317,7 +317,10 @@ TAGS = {"a": "READER_0", "b": "READER_1", "c": "READER_WRITER_0", "d": "READER_W
 
 def job_csrs(cluster, job):
     """A job's CSRs in the order they are written: (name, value, arena-relative). The names
-    are streamer_csr_addr_map.h's and snax-versacore-forge.h's."""
+    are streamer_csr_addr_map.h's and snax-versacore-forge.h's. A value of None is one the
+    job does not use: the base and the strides of a mover none of whose channels is on (its
+    addresses are never asked for; its bounds still count its beats), and the first rescale's
+    zero point and shift where D is not requantized."""
     out = []
     for which in "abcd":
         m, tag = job[which], TAGS[which]
@@ -325,22 +328,24 @@ def job_csrs(cluster, job):
         if len(m["ss"]) != len(cluster.spatial[which]):
             fail(f"mover {which.upper()}: {len(m['ss'])} spatial strides, the cluster has "
                  f"{len(cluster.spatial[which])}")
-        out.append((f"BASE_PTR_{tag}_LOW", m["base"], True))
-        out += [(f"S_STRIDE_{tag}_{i}", v, False) for i, v in enumerate(m["ss"])]
+        if m["en"] is not None and not cluster.masked[which]:
+            fail(f"mover {which.upper()} has no channel enable in this cluster")
+        used = m["en"] != 0
+        out.append((f"BASE_PTR_{tag}_LOW", m["base"] if used else None, True))
+        out += [(f"S_STRIDE_{tag}_{i}", v if used else None, False)
+                for i, v in enumerate(m["ss"])]
         out += [(f"T_BOUND_{tag}_{i}", v, False) for i, v in enumerate(tb)]
-        out += [(f"T_STRIDE_{tag}_{i}", v, False) for i, v in enumerate(ts)]
+        out += [(f"T_STRIDE_{tag}_{i}", v if used else None, False) for i, v in enumerate(ts)]
         if cluster.masked[which]:
             if cluster.channels[which] > 32:
                 fail("a channel mask of over 32 channels is not written")
             full = (1 << cluster.channels[which]) - 1
             out.append((f"ENABLED_CHANNEL_{tag}", full if m["en"] is None else m["en"], False))
-        elif m["en"] is not None:
-            fail(f"mover {which.upper()} has no channel enable in this cluster")
     if cluster.b_transpose:
         out.append(("READER_EXTENSION_1_CSR_BASE", int(job.get("transpose_b", False)), False))
     shift = job["shift"]
-    out += [("VC_RQ1_INPUT_ZP", (1 << (shift - 1)) if shift else 0, False),
-            ("VC_RQ1_SHIFT", shift, False),
+    out += [("VC_RQ1_INPUT_ZP", (1 << (shift - 1)) if shift else None, False),
+            ("VC_RQ1_SHIFT", shift or None, False),
             ("VC_RQ_ENABLE", 3 if shift else 0, False),
             ("VC_ACCUM_BOUND", job["beats"], False),
             ("VC_OUTPUT_BOUND", job["tiles"], False),
@@ -348,44 +353,41 @@ def job_csrs(cluster, job):
     return out
 
 
-def job_csr_num(cluster):
-    """The CSRs a job writes: what csr_program's rows hold at most, a word each."""
-    movers = sum(1 + len(cluster.spatial[w]) + 2 * cluster.loops[w] + int(cluster.masked[w])
-                 for w in "abcd")
-    return movers + 6 + int(bool(cluster.b_transpose))
-
-
 def csr_program(cluster, jobs):
-    """The jobs' CSR writes as C, and the values a job's writes take.
+    """The jobs' CSR writes as C.
 
-    Returns (text, values): ``text`` defines SF_INIT_CSRS(arena), the writes of the CSRs every
-    job holds at one value, SF_JOB_CSRS(v, arena), the writes of the others from a job's
-    values v (uint32_t, SF_JOB_VALS of them), and SF_FIRST_JOB_CSRS(arena), the same writes
-    with the first job's values as constants, for a program that configures its first job
-    before the values are in L1; ``values`` is one row per job. Each write names its CSR, so
-    it is one csrw; the program keeps the rows in L1, where a load is one cycle."""
+    Defines SF_INIT_CSRS(arena), the writes of the CSRs that every job using them holds at
+    one value; SF_JOB_CSRS(i, arena), job i's writes of the others (i a literal), less those
+    it does not use and those already at its value; and SF_FOR_JOBS(F, arena), F(i, arena)
+    for every job in turn. A program writes SF_INIT_CSRS and then configures the jobs in
+    their order, each once. Every write names its CSR and takes its value as a constant (a
+    base as the arena's address plus one), so it is two or three instructions and no load,
+    and being laid out job after job, with no loop, none of it is computed ahead of its job."""
     rows = [job_csrs(cluster, j) for j in jobs]
     names = [n for n, _, _ in rows[0]]
     for r in rows:
         if [n for n, _, _ in r] != names:
             fail("the jobs do not write the same CSRs")
-    varies = [len({r[i][1] for r in rows}) > 1 for i in range(len(names))]
-    init = ["#define SF_INIT_CSRS(arena) \\", "    do { \\"]
-    body = ["#define SF_JOB_CSRS(v, arena) \\", "    do { \\"]
-    first = ["#define SF_FIRST_JOB_CSRS(arena) \\", "    do { \\"]
-    k = 0
-    for i, (name, value, rel) in enumerate(rows[0]):
-        const = f"(arena) + {value}u" if rel else f"{value}u"
-        if varies[i]:
-            src = f"(arena) + (v)[{k}]" if rel else f"(v)[{k}]"
-            body.append(f"        csrw_ss({name}, {src}); \\")
-            first.append(f"        csrw_ss({name}, {const}); \\")
-            k += 1
-        else:
-            init.append(f"        csrw_ss({name}, {const}); \\")
-    for block in (init, body, first):
-        block.append("    } while (0)")
-    values = np.array([[r[i][1] for i in range(len(names)) if varies[i]] for r in rows],
-                      dtype=np.uint32).reshape(len(rows), k)
-    text = "\n".join([f"#define SF_JOB_VALS {k}", ""] + init + [""] + body + [""] + first)
-    return text, values
+
+    def block(name, writes):
+        lines = [f"#define {name}(arena) \\", "    do { \\"]
+        lines += [f"        csrw_ss({n}, {f'(arena) + {v}u' if rel else f'{v}u'}); \\"
+                  for n, v, rel in writes]
+        return lines + ["    } while (0)", ""]
+
+    # a CSR's values over the jobs that use it: one value is written once, before any job
+    used = [{r[i][1] for r in rows} - {None} for i in range(len(names))]
+    text = block("SF_INIT_CSRS", [c for i, c in enumerate(rows[0]) if len(used[i]) == 1
+                                  for c in [(c[0], min(used[i]), c[2])]])
+    now = [None] * len(names)  # what the jobs so far have left in each of the others
+    for j, r in enumerate(rows):
+        writes = [c for i, c in enumerate(r)
+                  if len(used[i]) > 1 and c[1] is not None and c[1] != now[i]]
+        for i, c in enumerate(r):
+            if c[1] is not None:
+                now[i] = c[1]
+        text += block(f"SF_JOB_CSRS_{j}", writes)
+    each = " ".join(f"F({j}, arena)" for j in range(len(rows)))
+    text += ["#define SF_JOB_CSRS(i, arena) SF_JOB_CSRS_##i(arena)",
+             f"#define SF_FOR_JOBS(F, arena) {each}"]
+    return "\n".join(text)

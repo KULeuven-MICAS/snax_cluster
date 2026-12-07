@@ -18,9 +18,10 @@
 //
 // The VersaCore core is the one worker. Each job's CSRs are written while the
 // job before still runs: a start waits for its unit to be free, and the
-// streamer and VersaCore take a job's CSRs as it starts. SF_OVERLAP=0 waits
-// for each job before configuring the next, and prints each job's VersaCore
-// and streamer performance counters.
+// streamer and VersaCore take a job's CSRs as it starts. data.h has the
+// writes with their values as constants, a job's less what the job before
+// left as it needs. SF_OVERLAP=0 waits for each job before configuring the
+// next, and prints each job's VersaCore and streamer performance counters.
 //
 // Every CSR write is in the run section, as the other snitch-forge programs'
 // are. SF_PRECONFIG=1 moves the first job's to the DMA section, where the
@@ -37,6 +38,19 @@
 #ifndef SF_PRECONFIG
 #define SF_PRECONFIG 0
 #endif
+
+// One job: its CSRs, its start and, after the last job or with SF_OVERLAP=0,
+// its end and its counters
+#define SF_RUN_JOB(i, arena)                                      \
+    {                                                             \
+        if ((i) || !SF_PRECONFIG) SF_JOB_CSRS(i, arena);          \
+        vc_start();                                               \
+        if (!SF_OVERLAP || (i) == SF_JOBS - 1) {                  \
+            vc_wait();                                            \
+            busy[i] = csrr_ss(VC_PERF_COUNTER);                   \
+            sbusy[i] = csrr_ss(STREAMER_PERFORMANCE_COUNTER_CSR); \
+        }                                                         \
+    }
 
 int main() {
     sf_t sf = sf_init();
@@ -63,7 +77,7 @@ int main() {
     if (sf_is_worker(&sf)) {
         vc_init();
         SF_INIT_CSRS(arena);
-        SF_FIRST_JOB_CSRS(arena);
+        SF_JOB_CSRS(0, arena);
     }
 #endif
     if (snrt_is_dm_core()) snrt_dma_wait_all();
@@ -72,21 +86,11 @@ int main() {
     uint32_t busy[SF_JOBS], sbusy[SF_JOBS];
     if (sf_is_worker(&sf)) {
         uint32_t t0 = sf_tic();
-        // a job's CSR values, in L1 with the inputs
-        const uint32_t *v = (const uint32_t *)(arena + SF_OFF_JOBS);
 #if !SF_PRECONFIG
         vc_init();
         SF_INIT_CSRS(arena);
 #endif
-        for (uint32_t i = 0; i < SF_JOBS; i++, v += SF_JOB_VALS) {
-            if (i || !SF_PRECONFIG) SF_JOB_CSRS(v, arena);
-            vc_start();
-            if (!SF_OVERLAP || i == SF_JOBS - 1) {
-                vc_wait();
-                busy[i] = csrr_ss(VC_PERF_COUNTER);
-                sbusy[i] = csrr_ss(STREAMER_PERFORMANCE_COUNTER_CSR);
-            }
-        }
+        SF_FOR_JOBS(SF_RUN_JOB, arena)
         sf_toc(&sf, t0);
     }
 

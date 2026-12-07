@@ -5,9 +5,9 @@
 
 # ds_cnn_versacore's data.h: ds_cnn's arrays (its draw and forward, so every value and the logits
 # are ds_cnn's at the same seed) laid out for the VersaCore of the cluster file --cfg names, and
-# the whole model as eleven jobs on it. The array has one shape, [16, 8, 8]: a tile is 16 pixels
-# by 8 output channels, a beat of A the pixels' words (8 values each), and a job computes
-# D = C + sum over a tile's beats of A B^T.
+# the whole model as eleven jobs on it, with one before them that clears the padded buffer. The
+# array has one shape, [16, 8, 8]: a tile is 16 pixels by 8 output channels, a beat of A the
+# pixels' words (8 values each), and a job computes D = C + sum over a tile's beats of A B^T.
 #
 # Activations are C8 planes: plane g holds the channels 8g .. 8g + 7 of every pixel as one word,
 # column by column, so the pixels down a column are words in a row. Three kinds of buffer:
@@ -50,11 +50,18 @@
 # and B by one bank. Advancing a C8 plane shifts both by eight. The PW weights account for
 # d's reversed channels, so the PW output and the pool use ordinary channel order.
 #
-# The inputs (the packed input, every B and C block, then the jobs' CSR values) lie in L1
-# first, and data.h holds them as one image, sf_in, moved in one transfer; the padded buffers
-# come from the zero memory when their borders are zero, as images otherwise. The CSR values
-# are in L1 so that configuring a job reads them in a cycle each, and data.h lists the writes by
-# CSR name (versacore_forge's csr_program). Before printing, the jobs run through
+# The inputs (the packed input and every B and C block) lie in L1 first, and data.h holds them
+# as one image, sf_in, moved in one transfer. data.h also lists every job's CSR writes, by CSR
+# name and with the values as constants (versacore_forge's csr_program).
+#
+# The padded buffer's borders are the depthwise's zero padding. Where they are zero (--range
+# forge) and the cluster's A, B and C channels can all be switched off, nothing is moved for
+# them: a twelfth job, the first, clears the buffer. With every reader channel off A, B and C
+# are zeros without a request to L1, so the sums are zeros, and D writes them as they are, 8
+# words a beat, over the whole buffer. It needs nothing the DMA brings, so a program can run
+# it while the inputs come (SF_CLEAR_JOBS).
+# Otherwise the padded buffers come from the zero memory, or as images where the borders are
+# data. Before printing, the jobs run through
 # versacore_forge's model of the movers, the array and D's rescales, and the logits must equal
 # forward's.
 
@@ -235,9 +242,9 @@ def images(a, g):
             "c": c_rows, "pa": padded(a["pa"]), "pb": padded(a["pb"])}
 
 
-def plan(cluster, g, img, two_pads):
+def plan(cluster, g, img, two_pads, clear):
     """The arena and the jobs. two_pads: the padded buffers pa and pb in turn, as ds_cnn's,
-    where one would do."""
+    where one would do. clear: a first job that clears the one padded buffer."""
     h, w, ct, nt, blk, cd = g.h, g.w, g.ct, g.nt, g.blk, g.cd
     c_at = {"conv": 0, "dw": ct, "pw": 5 * ct, "fc": 9 * ct, "zero": 9 * ct + nt}
     ar = vf.Arena()
@@ -252,11 +259,14 @@ def plan(cluster, g, img, two_pads):
     ar.take("bfc", img["bfc"].nbytes, align=blk)
     ar.take("bpool", img["bpool"].nbytes, align=blk)
     ar.take("c", img["c"].nbytes, phase=past(PHASE_C, c_at["dw"] * cd))
-    ar.take("jobs", 11 * vf.job_csr_num(cluster) * 4)
     in_bytes = ar.close()
     pads = ("pa", "pb") if two_pads else ("pa",)
+    # a tile's int32 sums are what the clear job writes a tile: the buffer it clears is whole
+    # tiles
+    tile_bytes = g.c_beats * cd
+    pad_bytes = ceil(ct * g.plane_p, tile_bytes) * tile_bytes if clear else ct * g.plane_p
     for name in pads:
-        ar.take(name, ct * g.plane_p, align=8, phase=past(7 if g.packed_dw else 8))
+        ar.take(name, pad_bytes, align=8, phase=past(7 if g.packed_dw else 8))
     ar.take("d", ct * g.plane_d, phase=past(PHASE_D))
     ar.take("p9", g.pool_tiles * MU * CH)
     fc_step = ceil(32 * nt, cd) * cd  # between a tile's beats: past every tile's first row
@@ -281,6 +291,14 @@ def plan(cluster, g, img, two_pads):
         tiles, rows = step
         return vf.mover(base, [g.tile_beats, w, tiles, ct], [cd, col, rows * 8, plane])
 
+    if clear:
+        # no reader channel on (their addresses are never asked for), D the sums as they are
+        tiles = pad_bytes // tile_bytes
+        job("zero", 1, tiles, 0,
+            vf.mover(o["pa"], [tiles], [0], enable=0),
+            vf.mover(o["pa"], [tiles], [0], enable=0),
+            vf.mover(o["pa"], [g.c_beats * tiles], [0], enable=0),
+            vf.mover(o["pa"], [g.c_beats * tiles], [cd]))
     ft, fs = g.full
     dt, dstep = g.dw
     # the conv: the window's words down the packed column, into pa's interior
@@ -324,7 +342,7 @@ def plan(cluster, g, img, two_pads):
         vf.mover(o["bfc"], [ct, nt], [blk, ct * blk]),
         vf.mover(o["c"] + c_at["fc"] * cd, [g.c_beats, nt], [0, cd]),
         vf.mover(o["logits"], [g.c_beats, nt], [fc_step, 32]))
-    return ar, jobs, in_bytes
+    return ar, jobs, in_bytes, pad_bytes
 
 
 def main():
@@ -345,9 +363,11 @@ def main():
     g = Geometry(cluster, args.H, args.W, args.C, args.N)
     img = images(a, g)
     zero_pads = not (img["pa"].any() or img["pb"].any())
-    ar, jobs, in_bytes = plan(cluster, g, img, not zero_pads)
-    text, values = vf.csr_program(cluster, jobs)
-    img["jobs"] = values
+    clear = zero_pads and all(cluster.masked[which] for which in "abc")
+    ar, jobs, in_bytes, pad_bytes = plan(cluster, g, img, not zero_pads, clear)
+    text = vf.csr_program(cluster, jobs)
+    if clear:  # the clear job's to write: the model's L1 has no zeros there
+        img["pa"] = np.full(pad_bytes, 0x5A, dtype=np.uint8)
 
     mem = np.zeros(ar.size, dtype=np.uint8)
     for name, arr in img.items():
@@ -355,7 +375,7 @@ def main():
             raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
             mem[ar.off[name]:ar.off[name] + raw.size] = raw
     sf_in = mem[:in_bytes].view(np.int8).copy()
-    cycles = [vf.run(mem, cluster, j) for j in jobs]
+    cycles = [vf.run(mem, cluster, j) for j in jobs][int(clear):]
     got = mem[ar.off["logits"]:ar.off["logits"] + 32 * g.nt].view(np.int32)[:args.N]
     if not np.array_equal(got, out):
         sys.exit("ds_cnn_versacore: the jobs through the model of the movers, the array and "
@@ -366,8 +386,8 @@ def main():
         inputs.update(sf_pa=img["pa"].reshape(-1), sf_pb=img["pb"].reshape(-1))
     sfd.write("ds_cnn_versacore", args, seed, inputs=inputs, outputs={"out": out})
     defs = {"SF_ARENA": ar.size, "SF_ARENA_ALIGN": g.round, "SF_JOBS": len(jobs),
-            "SF_IDEAL_CYCLES": sum(cycles), "SF_ZERO_PADS": int(zero_pads),
-            "SF_PAD_BYTES": g.ct * g.plane_p}
+            "SF_CLEAR_JOBS": int(clear), "SF_IDEAL_CYCLES": sum(cycles),
+            "SF_ZERO_PADS": int(zero_pads), "SF_PAD_BYTES": pad_bytes}
     defs.update({f"SF_OFF_{k.upper()}": v for k, v in ar.off.items()})
     for k, v in defs.items():
         print(f"#define {k} {v}")

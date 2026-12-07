@@ -7,9 +7,9 @@ A VersaCore cluster sized for keyword spotting's DS-CNN (MLPerf Tiny, snax-forge
 sw/apps/snitch-forge/ds_cnn_versacore runs it whole, and its data/datagen.py has the layouts).
 
 The 1024-MAC output-stationary array is [Mu, Ku, Nu] = [16, 8, 8]. A pointwise
-beat takes 16 words of activations and 8 words of weights. The 1024-bit C/D port
-loads a 16-by-8 tile's int32 biases in four beats and writes its requantized int8
-output in one. The 40 accelerator ports share 32 TCDM banks.
+beat takes 16 words of activations and 8 words of weights. The 512-bit C/D port
+loads a 16-by-8 tile's int32 biases in eight beats and writes its requantized int8
+output in two. The 32 accelerator ports share 32 TCDM banks.
 
 For depthwise, A reads 13 successive C8 pixels and B reads just two words per tap.
 The 7-by-9 byte transpose places eight packed weights on an 8-by-8 anti-diagonal.
@@ -18,6 +18,16 @@ the input-channel dimension of the next pointwise weights to match.
 
 D applies HasRescaleDown (32 to 16 bits) and HasRescaleDownEfficient (16 to 8 bits)
 to implement min(max(z >> s, 0), 127). Both are disabled for the classifier.
+
+A's, B's and C's channels can be switched off. With all of them off the readers give
+zeros without a request to L1, and D writes the zero sums: that job clears the padded
+buffer while the DMA moves the inputs.
+
+The C/D width sets the rescales' lanes: 16 of the first, each with a 32-by-32-bit
+multiplier, and 32 of the second at 512 bits. A 1024-bit port (16 C/D channels and
+FIFOs of depth 4, 40 ports, both rescales at dataWidth 1024) runs the network in
+7633 cycles instead of 7743 with DMA, for twice those lanes; the mapping takes
+either width.
 
 Naming convention:
     The configuration file is named as snax_<cluster_name>_cluster.hjson
@@ -145,14 +155,14 @@ Naming convention:
                 [
                     snax_versacore
                 ]
-                // A 16, B 8, shared C/D 16
-                snax_tcdm_ports: 40
+                // A 16, B 8, shared C/D 8
+                snax_tcdm_ports: 32
                 // DW moves B by one bank between kernel rows. All movers reach every bank.
                 sparse_interconnect_config:
                 [
                     [16, 1]
                     [8, 1]
-                    [16, 1]
+                    [8, 1]
                 ]
                 snax_num_rw_csr: 7
                 snax_num_ro_csr: 2
@@ -199,8 +209,8 @@ Naming convention:
                 snax_versacore_array_output_d_width: 4096
                 snax_versacore_serial_a_width: 1024
                 snax_versacore_serial_b_width: 512
-                // 32 int32 values, or 16 TCDM words per beat
-                snax_versacore_serial_c_d_width: 1024
+                // 16 int32 values, or 8 TCDM words per beat
+                snax_versacore_serial_c_d_width: 512
                 snax_versacore_adder_tree_delay: 0
                 snax_versacore_spatial_unrolling:
                 [
@@ -280,10 +290,10 @@ Naming convention:
             spatial_bounds:
             [
                 [
-                    16
+                    8
                 ]
                 [
-                    16
+                    8
                 ]
             ]
             temporal_dim:
@@ -293,13 +303,19 @@ Naming convention:
             ]
             num_channel:
             [
-                16
-                16
+                8
+                8
             ]
             fifo_depth:
             [
-                4
-                4
+                2
+                2
+            ]
+            // C's channels are off in the job that clears the padded buffer
+            configurable_channel:
+            [
+                1
+                0
             ]
             datapath_extensions:
             [
@@ -309,13 +325,13 @@ Naming convention:
                     {
                         in_elementWidth: 32
                         out_elementWidth: 16
-                        dataWidth: 1024
+                        dataWidth: 512
                     }
                     HasRescaleDownEfficient:
                     {
                         in_elementWidth: 16
                         out_elementWidth: 8
-                        dataWidth: 1024
+                        dataWidth: 512
                     }
                 }
             ]

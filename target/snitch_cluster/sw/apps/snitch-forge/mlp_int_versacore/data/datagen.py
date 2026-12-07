@@ -21,10 +21,10 @@
 #   a1, a2  D of layers 1 and 2 through the requant, int8, as they are: the next layer's B
 #   out     D of layer 3, the int32 sums: the logits
 #
-# The inputs lie in L1 in that order (the weights, x, the biases, then the jobs' CSR values),
-# and data.h holds them as one image of that part of L1, sf_in, so the DMA moves them in one
-# transfer; a1, a2 and out follow. The CSR values are in L1 so that configuring a job reads
-# them in a cycle each, and data.h lists the writes by CSR name (versacore_forge's csr_program).
+# The inputs lie in L1 in that order (the weights, x, the biases), and data.h holds them as
+# one image of that part of L1, sf_in, so the DMA moves them in one transfer; a1, a2 and out
+# follow. data.h also lists every job's CSR writes, by CSR name and with the values as
+# constants (versacore_forge's csr_program).
 # Before printing, the jobs run through versacore_forge's model of the movers, the array and D's
 # two rescales, and the logits must equal forward's.
 
@@ -85,7 +85,6 @@ def plan(cluster, d):
     ar.take("x", d[0])
     for k in range(3):
         ar.take(f"b{k + 1}", rows[k] * 4)
-    ar.take("jobs", 3 * vf.job_csr_num(cluster) * 4)
     in_bytes = ar.close()
     ar.take("a1", rows[0])
     ar.take("a2", rows[1])
@@ -129,8 +128,7 @@ def main():
     images = {"x": x, "b1": b[0], "b2": b[1], "b3": b[2]}
     images.update({f"W{k + 1}": tile_a(w[k], mu, ku) for k in range(3)})
 
-    text, values = vf.csr_program(cluster, jobs)
-    images["jobs"] = values
+    text = vf.csr_program(cluster, jobs)
 
     mem = np.zeros(ar.size, dtype=np.uint8)
     for name, arr in images.items():
