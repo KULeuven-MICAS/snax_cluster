@@ -26,7 +26,9 @@
 // hold it until the unit is free, the next CSR write waits for that, and the
 // streamer and GeMMX latch a job's CSRs when it starts. SF_OVERLAP=0 waits
 // for each job before configuring the next, and prints each job's GeMMX and
-// streamer performance counters. The program checks y, the scores and V^T.
+// streamer performance counters. The program checks y, the scores and V^T
+// where the jobs left them in L1, so the run section is the jobs alone and
+// nothing is copied out.
 
 #include "snitch_forge.h"
 
@@ -119,7 +121,6 @@ static int check_i8(const char *name, uintptr_t got, const in_t *golden,
 int main() {
     sf_t sf = sf_init();
     uintptr_t arena = (uintptr_t)sf_l1(&sf, SF_ARENA);
-    acc_t *outl = (acc_t *)sf_l1(&sf, sizeof(out));
 
     // the buffers below the cores' stacks, at the top of L1
     uint32_t stacks = snrt_cluster_core_num() * 2 * (1 << SNRT_LOG2_STACK_SIZE);
@@ -167,19 +168,13 @@ int main() {
             set_gemmx_start();
         }
         sf_toc(&sf, t0);
-        const in_t *y = (const in_t *)(arena + SF_OFF_Y);  // y's blocks
-        for (uint32_t i = 0; i < SF_L * SF_D; i++) outl[i] = y[i];
     }
 
-    sf_section(&sf, SF_DMA_OUT);
-    if (snrt_is_dm_core()) {
-        snrt_dma_start_1d(out, outl, sizeof(out));
-        snrt_dma_wait_all();
-    }
+    sf_section(&sf, SF_DMA_OUT);  // nothing: the outputs are checked in L1
 
     sf_section(&sf, SF_CHECK);
     if (sf.core != 0) return 0;
-    int errors = sf_check(out, out_golden, SF_L * SF_D);
+    int errors = check_i8("y", arena + SF_OFF_Y, y_golden, sizeof(y_golden));
     errors += check_i8("s", arena + SF_OFF_S, s_golden, sizeof(s_golden));
     errors += check_i8("vt", arena + SF_OFF_VT, vt_golden, sizeof(vt_golden));
     if (!SF_OVERLAP)

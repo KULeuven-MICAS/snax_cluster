@@ -25,7 +25,8 @@
 # cluster's sparse interconnect lets channel r of B, C and D8 reach only the banks r mod 8, so their
 # bases and strides sit on 64-byte lines, as the blocks do. Before printing, the jobs run through a
 # model of the streamers and snax_utils' GeMMX rescale, and q, k, vt, s, a, g and y must equal the
-# reference's. The program checks y, s and vt.
+# reference's. The program checks y, s and vt where the jobs left them in L1, with nothing copied
+# out.
 
 import os
 import sys
@@ -245,8 +246,9 @@ def main():
         sys.exit(f"encoder_int_gemmx: the jobs through the streamers' model and GeMMX's rescale "
                  f"give other {', '.join(wrong)} than the reference")
     inputs = {n: imgs[n] for n in ("x", "wq", "wk", "wv", "wo", "w1", "w2", "o")}
-    sfd.write("encoder_int_gemmx", args, seed, inputs=inputs, outputs={"out": tiles(r["y"])})
+    sfd.write("encoder_int_gemmx", args, seed, inputs=inputs, outputs={})
     for name, arr, t in (("c_wo", imgs["c_wo"], "acc_t"), ("c_w2", imgs["c_w2"], "acc_t"),
+                         ("y_golden", tiles(r["y"]), "in_t"),
                          ("s_golden", np.concatenate([tiles(s) for s in r["s"]]), "in_t"),
                          ("vt_golden", tiles(r["vt"]), "in_t")):
         print(sfd.format_vector_definition(f"const {t}", name, arr, alignment=sfd.ALIGNMENT))
