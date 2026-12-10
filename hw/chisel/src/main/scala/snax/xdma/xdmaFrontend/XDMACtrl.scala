@@ -489,8 +489,9 @@ class XDMACtrl(readerparam: XDMAParam, writerparam: XDMAParam, clusterName: Stri
       when {
         // Cfg at source side is valid, Reader is not busy, the Writer's current / next cfg is not Chained Write
         currentCfgSrc.valid && (~(currentCfgDst.valid && currentCfgDst.bits.remoteLoopback)) && (
-          // The local loopback condition: The next cfg at the writer side is its counterpart
-          (currentCfgSrc.bits.localLoopback && currentCfgSrc.bits.readerPtr === currentCfgDst.bits.readerPtr && currentCfgSrc.bits
+          // The local loopback condition: The next cfg at the writer side is its counterpart, and the writer is idle so
+          // that both sides start together
+          (currentCfgSrc.bits.localLoopback && currentCfgDst.valid && currentStateDst === sIdle && currentCfgSrc.bits.readerPtr === currentCfgDst.bits.readerPtr && currentCfgSrc.bits
             .writerPtr(0) === currentCfgDst.bits.writerPtr(0)) ||
             // The remote read condition: All loopback is false
             (currentCfgSrc.bits.localLoopback === false.B && currentCfgSrc.bits.remoteLoopback === false.B)
@@ -502,12 +503,16 @@ class XDMACtrl(readerparam: XDMAParam, writerparam: XDMAParam, clusterName: Stri
       }
     }
     is(sWaitBusy) {
-      when(currentCfgSrc.bits.axiTransferBeatSize === 0.U) {
-        // If the transfer size is zero, do not wait for busy signal
+      when(io.localXDMACfg.readerBusy) {
+        nextStateSrc := sBusy
+      }.elsewhen(
+        currentCfgSrc.bits.axiTransferBeatSize === 0.U || currentCfgSrc.bits.aguCfg.temporalBounds
+          .map(_ === 0.U)
+          .reduce(_ || _)
+      ) {
+        // If the transfer size is zero on either side and the reader did not start, do not wait for busy signal
         nextStateSrc        := sIdle
         currentCfgSrc.ready := true.B
-      }.elsewhen(io.localXDMACfg.readerBusy) {
-        nextStateSrc := sBusy
       }
     }
     is(sBusy) {
@@ -524,8 +529,9 @@ class XDMACtrl(readerparam: XDMAParam, writerparam: XDMAParam, clusterName: Stri
       when {
         // Cfg at destination side is valid, Writer is not busy
         currentCfgDst.valid && (
-          // The local loopback condition: The next cfg at the writer side is its counterpart
-          (currentCfgDst.bits.localLoopback && currentCfgSrc.bits.readerPtr === currentCfgDst.bits.readerPtr && currentCfgSrc.bits
+          // The local loopback condition: The next cfg at the reader side is its counterpart, and the reader is idle so
+          // that both sides start together
+          (currentCfgDst.bits.localLoopback && currentCfgSrc.valid && currentStateSrc === sIdle && currentCfgSrc.bits.readerPtr === currentCfgDst.bits.readerPtr && currentCfgSrc.bits
             .writerPtr(0) === currentCfgDst.bits.writerPtr(0)) ||
             // The remote write condition: All loopback is false
             (currentCfgDst.bits.localLoopback === false.B && currentCfgDst.bits.remoteLoopback === false.B) ||
@@ -539,12 +545,12 @@ class XDMACtrl(readerparam: XDMAParam, writerparam: XDMAParam, clusterName: Stri
       }
     }
     is(sWaitBusy) {
-      when(currentCfgDst.bits.axiTransferBeatSize === 0.U) {
+      when(io.localXDMACfg.writerBusy) {
+        nextStateDst := sBusy
+      }.elsewhen(currentCfgDst.bits.axiTransferBeatSize === 0.U) {
         // If the transfer size is zero, do not wait for busy signal
         nextStateDst        := sIdle
         currentCfgDst.ready := true.B
-      }.elsewhen(io.localXDMACfg.writerBusy) {
-        nextStateDst := sBusy
       }
     }
     is(sBusy) {

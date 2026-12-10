@@ -105,7 +105,10 @@ class ReaderIO(param: ReaderWriterParam)
     with HasTCDMResponder
     with HasOutputDataIO
 
-class WriterIO(param: ReaderWriterParam) extends ReaderWriterCommomIO(param) with HasTCDMRequestor with HasInputDataIO
+class WriterIO(param: ReaderWriterParam) extends ReaderWriterCommomIO(param) with HasTCDMRequestor with HasInputDataIO {
+  // The data buffer holds no beat
+  val dataBufferEmpty = Output(Bool())
+}
 
 class ReaderWriterIO(readerParam: ReaderWriterParam, writerParam: ReaderWriterParam) extends Bundle {
   // As they share the same TCDM interface, different number of channel is meaningless
