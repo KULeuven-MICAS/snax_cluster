@@ -66,11 +66,9 @@ class RescalePE(params: RescaleSIMDParams) extends Module with RequireAsyncReset
   var1 := (var0 >> (io.ctrl_i.shift_i.asUInt - 1.U))(31, 0).asSInt
 
   when(io.ctrl_i.double_round_i) {
-    var2 := (Mux(
-      var1 >= 0.S,
-      var1 + 1.S,
-      var1 - 1.S
-    ) >> 1.U) + io.ctrl_i.output_zp_i
+    // var1 is the result times two, so adding one before the last shift rounds to nearest (ties up). The shift
+    // rounds down for negative values as well, so they need the same +1 (with -1 they would land one below).
+    var2 := ((var1 +& 1.S) >> 1.U) + io.ctrl_i.output_zp_i
   }.otherwise {
     var2 := (var1 >> 1.U) + io.ctrl_i.output_zp_i
   }
