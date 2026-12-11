@@ -65,7 +65,8 @@ class AccumulateCtrl(
 
   switch(state) {
     is(Busy) {
-      when(accumulate_counter.io.value === (io.pooling_size - 1.U(8.W))) {
+      // the window ends only with its last input: without it there is nothing to send yet
+      when(accumulate_counter.io.value === (io.pooling_size - 1.U(8.W)) && io.previous_valid) {
         when(io.output_ready) {
           state := Busy
         }.otherwise {
@@ -76,7 +77,7 @@ class AccumulateCtrl(
       }
     }
     is(WaitingOutput) {
-      when(io.output_ready) {
+      when(io.output_ready && io.previous_valid) {
         state := Busy
       }.otherwise {
         state := WaitingOutput
@@ -95,7 +96,15 @@ class AccumulateCtrl(
   switch(state) {
     is(Busy) {
       when(accumulate_counter.io.value === (io.pooling_size - 1.U(8.W))) {
-        when(io.output_ready) {
+        when(!io.previous_valid) {
+          // the last input of the window has not arrived: keep the partial sums and wait for it
+          io.self_valid        := false.B
+          counter_active       := false.B
+          reset_counter        := false.B
+          io.self_ready        := true.B
+          io.accumulate_reset  := false.B
+          io.accumulate_update := false.B
+        }.elsewhen(io.output_ready) {
           io.self_valid        := true.B
           counter_active       := true.B
           reset_counter        := false.B
@@ -120,11 +129,11 @@ class AccumulateCtrl(
       }
     }
     is(WaitingOutput) {
-      io.self_valid        := true.B
+      io.self_valid        := io.previous_valid
       counter_active       := io.output_ready
       reset_counter        := false.B
       io.self_ready        := io.output_ready
-      io.accumulate_reset  := io.output_ready
+      io.accumulate_reset  := io.output_ready && io.previous_valid
       io.accumulate_update := false.B
     }
   }
