@@ -5,7 +5,10 @@ import scala.util.Random
 import chiseltest._
 import snax.DataPathExtension.HasRescaleDownEfficient
 
-class RescaleDownEfficientTester extends DataPathExtensionTester(TreadleBackendAnnotation) {
+class RescaleDownEfficientTester(inputBound: Int, input_zp: Int, output_zp: Int)
+    extends DataPathExtensionTester(TreadleBackendAnnotation) {
+
+  def this() = this(2 << 22, 0, 0)
 
   def GoldenModelEfficient(
     input:      Int,
@@ -79,9 +82,7 @@ class RescaleDownEfficientTester extends DataPathExtensionTester(TreadleBackendA
       in_elementWidth  = 32,
       out_elementWidth = 8
     )
-  val input_zp     = 0
   val multiplier   = 1140768824
-  val output_zp    = 0
   val shift        = 47
   val csr_vec      = Seq(input_zp, multiplier, output_zp, shift)
 
@@ -92,7 +93,7 @@ class RescaleDownEfficientTester extends DataPathExtensionTester(TreadleBackendA
 
   for (_ <- 0 until 128) {
     // val inputMatrix: Array[Int] = Array.fill(64)(1360653)
-    val inputMatrix: Array[Int] = Array.fill(64)(Random.between(-2 << 22, 2 << 22))
+    val inputMatrix: Array[Int] = Array.fill(64)(Random.between(-inputBound, inputBound))
     val inputMatrix1 = inputMatrix.slice(0, 16)
     val inputMatrix2 = inputMatrix.slice(16, 32)
     val inputMatrix3 = inputMatrix.slice(32, 48)
@@ -110,3 +111,7 @@ class RescaleDownEfficientTester extends DataPathExtensionTester(TreadleBackendA
   val output_data_vec = outputData.toSeq
 
 }
+
+// Inputs up to 2^30, so most results lie far outside the int8 range and must saturate; the output zero point
+// of 100 must not pull the large negative ones back into range.
+class RescaleDownEfficientSaturationTester extends RescaleDownEfficientTester(1 << 30, 6963, 100)

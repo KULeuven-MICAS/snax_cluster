@@ -582,8 +582,10 @@ def postprocessing_simd_golden_model_V3(
     This function performs SIMD postprocessing of data given approximate
     algorithm of TOSA.rescale, with dynamically scaled shifts.
     """
+    # Python integers throughout: the hardware saturates results outside the
+    # output range, and int32 arithmetic here would wrap them instead.
     # Step 1: Subtract input zero point
-    var_1 = data_in - input_zp_i
+    var_1 = int(data_in) - int(input_zp_i)
 
     # Additional Step 1:
     bits_to_shift_input = max(0, 9 + shift_i - ceil(np.log2(multiplier_i)) - 16)
@@ -596,10 +598,10 @@ def postprocessing_simd_golden_model_V3(
     shift_i = shift_i - bits_to_shift_input - bits_to_shift_multiplier
 
     # Step 2: Multiply with the multiplier avoiding overflow
-    var_2 = np.int32(var_1) * np.int32(multiplier_i)
+    var_2 = var_1 * int(multiplier_i)
 
     # Step 3: Left shift one
-    shifted_one = np.int32(1 << (shift_i - 1))
+    shifted_one = 1 << (shift_i - 1)
 
     # Step 4: Add shifted one
     var_3 = var_2 + shifted_one
@@ -607,13 +609,9 @@ def postprocessing_simd_golden_model_V3(
     # Step 5: Double rounding
     if double_round_i:
         if var_1 > 0:
-            var_4 = var_3 + np.int32(
-                1 << (30 - bits_to_shift_multiplier - bits_to_shift_input)
-            )
+            var_4 = var_3 + (1 << (30 - bits_to_shift_multiplier - bits_to_shift_input))
         else:
-            var_4 = var_3 - np.int32(
-                1 << (30 - bits_to_shift_multiplier - bits_to_shift_input)
-            )
+            var_4 = var_3 - (1 << (30 - bits_to_shift_multiplier - bits_to_shift_input))
 
     if shift_i > 31 - bits_to_shift_multiplier - bits_to_shift_input:
         var_5 = var_4
@@ -621,7 +619,7 @@ def postprocessing_simd_golden_model_V3(
         var_5 = var_3
 
     # Step 6: Shift right
-    var_6 = np.int32(var_5 >> shift_i)
+    var_6 = var_5 >> shift_i
 
     # Step 7: Add output zero point
     var_7 = var_6 + output_zp_i

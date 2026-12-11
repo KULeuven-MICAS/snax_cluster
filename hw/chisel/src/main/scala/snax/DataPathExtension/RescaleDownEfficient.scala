@@ -21,33 +21,45 @@ class RescaleDownEfficientPE(
     val thirty_one_minus_shifts = Input(SInt(6.W))
   })
 
-  // Zero compensate the input data
-  val zero_compensated_data_i = Wire(SInt(in_elementWidth.W))
-  zero_compensated_data_i := io.data_i.bits - io.input_zp
+  // Zero compensate the input data (one bit wider, so data - input_zp cannot wrap)
+  val zero_compensated_data_i = Wire(SInt((in_elementWidth + 1).W))
+  zero_compensated_data_i := io.data_i.bits -& io.input_zp
 
-  // Pre-shift the input data
-  val pre_shifted_data_i = Wire(SInt(16.W))
-  pre_shifted_data_i := zero_compensated_data_i >> io.bits_to_shift_input
+  // Pre-shift the input data. For a result inside the output range the pre-shifted value fits in 15 bits, so a
+  // value that needs more than 17 bits belongs to a result of at least twice the output range. It saturates here,
+  // and the output then saturates to the right end whatever the output zero point is.
+  val PRE_SHIFTED_W      = 17
+  val pre_shifted_full   = zero_compensated_data_i >> io.bits_to_shift_input
+  val pre_shifted_max    = ((1 << (PRE_SHIFTED_W - 1)) - 1).S
+  val pre_shifted_min    = (-(1 << (PRE_SHIFTED_W - 1))).S
+  val pre_shifted_data_i = Wire(SInt(PRE_SHIFTED_W.W))
+  pre_shifted_data_i := Mux(
+    pre_shifted_full > pre_shifted_max,
+    pre_shifted_max,
+    Mux(pre_shifted_full < pre_shifted_min, pre_shifted_min, pre_shifted_full)
+  )
 
-  // Multiply the pre-shifted data with the pre-shifted multiplier
-  val multiplied_data_i = Wire(SInt(32.W)) // Length of input data + multiplier
+  // Multiply the pre-shifted data with the pre-shifted multiplier. 17 x 16 bits plus the rounding terms need
+  // 34 bits, so nothing below wraps.
+  val ACC_W             = 34
+  val multiplied_data_i = Wire(SInt(ACC_W.W))
   multiplied_data_i := pre_shifted_data_i * io.pre_shifted_multiplier
 
   // add value for rounding
-  val shifted_one = Wire(SInt(32.W))
+  val shifted_one = Wire(SInt(ACC_W.W))
   shifted_one := (1.S << (io.post_shift - 1.U)).asSInt
 
-  val shifted_data_i = Wire(SInt(32.W))
+  val shifted_data_i = Wire(SInt(ACC_W.W))
   shifted_data_i := (multiplied_data_i + shifted_one)
 
-  val scaled_32_data = Wire(SInt(32.W))
+  val scaled_32_data = Wire(SInt(ACC_W.W))
   when(zero_compensated_data_i > 0.S) {
     scaled_32_data := shifted_data_i + io.double_rounding_account
   }.otherwise {
     scaled_32_data := shifted_data_i - io.double_rounding_account
   }
 
-  val correct_shift_value = Wire(SInt(32.W))
+  val correct_shift_value = Wire(SInt(ACC_W.W))
   when(Cat(0.U(1.W), io.post_shift).asSInt > io.thirty_one_minus_shifts) {
     correct_shift_value := scaled_32_data
   }.otherwise {
@@ -55,10 +67,10 @@ class RescaleDownEfficientPE(
   }
 
   // Shift the data with the remaining bits to be shifted
-  val shifted_value = Wire(SInt(32.W))
+  val shifted_value = Wire(SInt(ACC_W.W))
   shifted_value := correct_shift_value >> io.post_shift
 
-  val zero_compensated_out = Wire(SInt(32.W))
+  val zero_compensated_out = Wire(SInt(ACC_W.W))
   zero_compensated_out := shifted_value + io.output_zp
 
   val intervalled_out = Wire(SInt(out_elementWidth.W))
