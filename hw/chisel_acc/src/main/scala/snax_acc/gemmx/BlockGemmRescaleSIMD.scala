@@ -413,6 +413,8 @@ endmodule
 #define meshRow $meshRow
 #define tileSize $tileSize
 #define meshCol $meshCol
+#define serialC32D32Width $serialC32D32Width
+#define serialD8Width $serialD8Width
 """
 
     val c_header_file_path =

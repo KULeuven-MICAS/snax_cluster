@@ -74,6 +74,11 @@ void set_gemmx_csr(int32_t tempLoop0, int32_t tempLoop1, int32_t tempLoop2,
                    int32_t* shared_bitpacked_shift, int32_t* shared_multiplier,
                    uint32_t temporal_loop_bound, uint32_t bypassSIMD);
 
+// Check that the streamers move exactly the data that GEMMX uses for the job in
+// the CSRs. A job whose settings disagree never finishes or leaves data for the
+// next job. Returns 0 if the settings agree. Call it before the two starts.
+int32_t check_gemmx_settings();
+
 // Set CSR to start GEMM
 inline void set_gemmx_start() { csrw_ss(GEMMX_START, 1); }
 
