@@ -123,6 +123,12 @@ int main() {
                       shared_bitpacked_shift, shared_multiplier, M * N,
                       bypassSIMD);
 
+        // Do not start a job that GEMMX and the streamers cannot finish
+        if (check_gemmx_settings()) {
+            printf("SNAX GEMM Conv2d: FAIL, invalid settings\n");
+            return 1;
+        }
+
         // Set CSR to start Streamer for conv2d
         set_gemmx_streamer_start();
 

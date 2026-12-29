@@ -258,6 +258,54 @@ void set_gemmx_csr(int32_t tempLoop0, int32_t tempLoop1, int32_t tempLoop2,
     csrw_ss(BYPASS_SIMD, bypassSIMD);
 }
 
+// Number of beats a streamer moves: the product of its temporal bounds
+static uint32_t streamer_beats(uint32_t t_bound_base, uint32_t t_bound_num) {
+    uint32_t beats = 1;
+    for (uint32_t i = 0; i < t_bound_num; i++) {
+        beats *= csrr_ss(t_bound_base + i);
+    }
+    return beats;
+}
+
+int32_t check_gemmx_settings() {
+    uint32_t k = csrr_ss(T_BOUND_K);
+    uint32_t n = csrr_ss(T_BOUND_N);
+    uint32_t m = csrr_ss(T_BOUND_M);
+    uint32_t bypassSIMD = csrr_ss(BYPASS_SIMD);
+
+    // GEMMX skips the whole job when one of the bounds is 0
+    uint32_t tiles = k == 0 ? 0 : m * n;
+    uint32_t c32_d32_beats =
+        tiles * (32 * meshRow * meshCol / serialC32D32Width);
+    uint32_t d8_beats = tiles * (8 * meshRow * meshCol / serialD8Width);
+
+    // inputs
+    if (streamer_beats(T_BOUND_BASE_READER_0, T_BOUND_NUM_READER_0) !=
+            k * tiles ||
+        streamer_beats(T_BOUND_BASE_READER_1, T_BOUND_NUM_READER_1) !=
+            k * tiles ||
+        streamer_beats(T_BOUND_BASE_READER_WRITER_0,
+                       T_BOUND_NUM_READER_WRITER_0) != c32_d32_beats) {
+        return -1;
+    }
+
+    // output: D32 without the SIMD unit, D8 with it
+    if (streamer_beats(T_BOUND_BASE_READER_WRITER_1,
+                       T_BOUND_NUM_READER_WRITER_1) !=
+            (bypassSIMD ? c32_d32_beats : 0) ||
+        streamer_beats(T_BOUND_BASE_WRITER_0, T_BOUND_NUM_WRITER_0) !=
+            (bypassSIMD ? 0 : d8_beats)) {
+        return -1;
+    }
+
+    // tiles that the SIMD unit rescales
+    if (!bypassSIMD && csrr_ss(TEMPORAL_LOOP_BOUND) != tiles) {
+        return -1;
+    }
+
+    return 0;
+}
+
 // Stall until Streamer and GEMM accelerator finish
 void wait_gemmx_and_streamer() {
     csrw_ss(STREAMER_START_CSR, 0);
